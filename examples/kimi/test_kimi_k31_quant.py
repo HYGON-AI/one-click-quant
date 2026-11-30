@@ -25,9 +25,10 @@ import collect_acts_kimi_k31_stream as calib  # noqa: E402
 
 
 def _unpack_int4_nibbles(packed: torch.Tensor) -> torch.Tensor:
-    """Unpack slimquant_w4a8 nibble-paired int8 back to signed int8 (-8..7)."""
-    even = (packed >> 4).to(torch.int8)
-    odd = ((packed << 4).to(torch.int8) >> 4).to(torch.int8)
+    """Unpack slimquant_w4a8 nibble-paired int8/uint8 back to signed int8 (-8..7)."""
+    packed_i8 = packed.to(torch.int8)
+    even = (packed_i8 >> 4).to(torch.int8)
+    odd = ((packed_i8 << 4).to(torch.int8) >> 4).to(torch.int8)
     out = torch.empty(packed.shape[0], packed.shape[1] * 2, dtype=torch.int8)
     out[..., ::2] = even
     out[..., 1::2] = odd
