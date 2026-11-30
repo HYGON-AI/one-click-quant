@@ -57,6 +57,10 @@ def send_one(url: str, model: str, prompt: str, idx: int) -> bool:
 
 
 def cmd_send(args: argparse.Namespace) -> int:
+    if args.num_samples <= 0:
+        raise ValueError(f"--num-samples must be > 0, got {args.num_samples}")
+    if args.concurrency <= 0:
+        raise ValueError(f"--concurrency must be > 0, got {args.concurrency}")
     prompts = build_calib_prompts(args.num_samples)
     t0 = time.time()
     ok = 0
@@ -76,12 +80,17 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
+    if args.num_layers <= 0:
+        raise ValueError(f"--num-layers must be > 0, got {args.num_layers}")
+    if args.min_rows <= 0:
+        raise ValueError(f"--min-rows must be > 0, got {args.min_rows}")
     calib_dir = Path(args.calib_dir)
     if not calib_dir.exists():
         raise FileNotFoundError(f"Missing calib_dir: {calib_dir}")
 
     missing = []
     bad = []
+    checked_tensors = 0
     min_rows_seen = 10**9
     for lid in range(args.num_layers):
         p = calib_dir / f"layer_{lid}.pt"
@@ -105,16 +114,18 @@ def cmd_audit(args: argparse.Namespace) -> int:
             if not torch.isfinite(t.float()).all():
                 bad.append((lid, k, "nan_or_inf"))
                 continue
+            checked_tensors += 1
             min_rows_seen = min(min_rows_seen, int(t.shape[0]))
 
-    if missing or bad:
+    if missing or bad or checked_tensors == 0:
         raise RuntimeError(
-            f"Calib audit failed! missing_layers={missing[:10]} (total {len(missing)}), "
+            f"Calib audit failed! checked_tensors={checked_tensors}, "
+            f"missing_layers={missing[:10]} (total {len(missing)}), "
             f"bad_entries={bad[:10]} (total {len(bad)})"
         )
     print(
-        f"CALIB_AUDIT_PASSED: layers=0..{args.num_layers - 1}, min_rows={min_rows_seen}, "
-        f"0 NaN/Inf in {calib_dir}"
+        f"CALIB_AUDIT_PASSED: layers=0..{args.num_layers - 1}, checked_tensors={checked_tensors}, "
+        f"min_rows={min_rows_seen}, 0 NaN/Inf in {calib_dir}"
     )
     return 0
 

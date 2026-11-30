@@ -21,6 +21,7 @@ if str(THIS_DIR) not in sys.path:
 
 import kimi_k31_mxfp4_to_int4 as p1  # noqa: E402
 import quantize_kimi_k31_mixed_w4a8_w8a8 as p2  # noqa: E402
+import collect_acts_kimi_k31_stream as calib  # noqa: E402
 
 
 def _unpack_int4_nibbles(packed: torch.Tensor) -> torch.Tensor:
@@ -125,6 +126,18 @@ class TestKimiK31Quant(unittest.TestCase):
         self.assertEqual(q.dtype, torch.int8)
         self.assertEqual(scale.shape, (2, 1))
         self.assertTrue(torch.allclose(q.float() * scale, w, atol=0.05))
+
+    def test_collect_acts_rejects_non_positive_args(self) -> None:
+        from argparse import Namespace
+
+        with self.assertRaises(ValueError):
+            calib.cmd_send(Namespace(url="http://127.0.0.1:30000", model="m", num_samples=0, concurrency=4))
+        with self.assertRaises(ValueError):
+            calib.cmd_send(Namespace(url="http://127.0.0.1:30000", model="m", num_samples=8, concurrency=0))
+        with self.assertRaises(ValueError):
+            calib.cmd_audit(Namespace(calib_dir=".", num_layers=0, min_rows=512))
+        with self.assertRaises(ValueError):
+            calib.cmd_audit(Namespace(calib_dir=".", num_layers=93, min_rows=-1))
 
 
 if __name__ == "__main__":
