@@ -140,6 +140,38 @@ class TestKimiK31Quant(unittest.TestCase):
         with self.assertRaises(ValueError):
             calib.cmd_audit(Namespace(calib_dir=".", num_layers=93, min_rows=-1))
 
+    def test_phase2_rejects_empty_shard_range(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            in_dir = tmp_dir / "in"
+            out_dir = tmp_dir / "out"
+            in_dir.mkdir()
+            plan_path = tmp_dir / "plan.json"
+            plan_path.write_text(json.dumps([[], []]), encoding="utf-8")
+
+            for s_start, s_end in ((2, 2), (1, 3)):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(THIS_DIR / "quantize_kimi_k31_mixed_w4a8_w8a8.py"),
+                        "--input-path",
+                        str(in_dir),
+                        "--output-path",
+                        str(out_dir),
+                        "--plan-path",
+                        str(plan_path),
+                        "--shard-start",
+                        str(s_start),
+                        "--shard-end",
+                        str(s_end),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("Invalid shard range", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

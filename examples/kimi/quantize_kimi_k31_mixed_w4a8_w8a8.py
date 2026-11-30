@@ -789,8 +789,17 @@ def main() -> int:
 
     s_start = args.shard_start
     s_end = args.shard_end if args.shard_end is not None else num_shards
+    if not (0 <= s_start < s_end <= num_shards):
+        raise ValueError(
+            f"Invalid shard range [{s_start}, {s_end}) for {num_shards} shards"
+        )
+    if args.num_gpus <= 0:
+        raise ValueError(f"--num-gpus must be > 0, got {args.num_gpus}")
+    gpu_count = torch.cuda.device_count()
+    if gpu_count <= 0:
+        raise RuntimeError("No CUDA devices found")
     shard_ids = list(range(s_start, s_end))
-    ngpu = max(1, min(args.num_gpus, torch.cuda.device_count()))
+    ngpu = min(args.num_gpus, gpu_count, len(shard_ids))
     chunk = (len(shard_ids) + ngpu - 1) // ngpu
     buckets = [shard_ids[i * chunk:(i + 1) * chunk] for i in range(ngpu) if shard_ids[i * chunk:(i + 1) * chunk]]
 
