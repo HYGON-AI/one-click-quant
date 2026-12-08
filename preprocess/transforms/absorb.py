@@ -122,6 +122,9 @@ def make_scales_from_alpha_beta(
     """``s = act^alpha / weight^beta`` (Flex AWQ-SSZ / Flex Smooth form)."""
     a = act_max.float().reshape(-1).clamp(min=1e-5)
     w = weight_max.float().reshape(-1).clamp(min=1e-5)
+    # Callers may pass a_max.cpu() with GPU weight_max (fused DeviceWeightStore).
+    if a.device != w.device:
+        w = w.to(device=a.device)
     if a.numel() != w.numel():
         raise ValueError(f"act_max ({a.numel()}) and weight_max ({w.numel()}) length mismatch")
     return (a**alpha) / (w**beta)

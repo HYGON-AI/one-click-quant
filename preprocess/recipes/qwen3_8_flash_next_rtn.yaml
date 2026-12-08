@@ -1,0 +1,30 @@
+# Qwen3.8-Flash-Next recipe for the fused preprocess -> RTN -> slimquant pass.
+#
+# It intentionally mirrors the reference pack
+# /public/opendas/DL_DATA/llm-models/Qwen3.8-Flash-Next-Mixed-w4a8, which was
+# produced by pure channel-wise RTN (qwen38_flash_bf16_experts_to_int4.py ->
+# ..._int4_to_int4_8.py -> ..._ngram_to_int8.py -> ..._mtp_to_w4a8.py):
+# every norm tensor in that pack is byte-identical to the BF16 source, so no
+# QuaRot fuse / AWQ-SSZ / Smooth was applied.
+#
+# Keeping transforms empty makes this pack bit-comparable with the reference:
+#   routed experts (fused 3D)     -> INT4 nibble, per-channel, scale = absmax/7/16
+#   attn q/k/v, shared expert,
+#   linear_attn in_proj_qkv/z,
+#   PLE ngram shards              -> INT8 per-channel, scale = absmax/127
+#   everything else               -> BF16 verbatim
+#
+# QuaRot is not usable on this architecture anyway (hyper-connection residual:
+# Hadamard does not commute with the unfused Gemma diagonal); see
+# preprocess/adapters/qwen3_8_flash_next.py.
+adapter: qwen3_8_flash_next
+
+unpack_mxfp4: false
+
+# No preprocess transforms: match the reference W4A8 pack exactly.
+transforms: []
+
+fused:
+  # MTP / embed / lm_head live in the non-layer bucket; nothing to flex there
+  # (kept explicit so a future recipe edit does not silently change the scheme).
+  flex_on_globals: false
