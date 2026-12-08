@@ -28,7 +28,7 @@ def _maybe_unpack_to_bf16(
     """Stream-unpack packed/quantized HF weights to a BF16 staging dir if needed."""
     staging = str(Path(save_dir).resolve()) + ".bf16_staging"
 
-    if adapter_name == "kimi_k3":
+    if adapter_name in ("kimi_k3", "kimi_k31_pro"):
         if not recipe.get("unpack_mxfp4", True):
             return model_dir
         from preprocess.adapters.kimi_k3 import KimiK3Adapter

@@ -20,6 +20,9 @@ ADAPTER_REGISTRY: Dict[str, Type[ModelAdapter]] = {
     "qwen3_8_flash": Qwen38FlashNextAdapter,
     "qwen4_exp": Qwen38FlashNextAdapter,
     "qwen4_exp_text": Qwen38FlashNextAdapter,
+    "qwen4_moe": Qwen38FlashNextAdapter,
+    "qwen4_moe_text": Qwen38FlashNextAdapter,
+    "qwen4-35b-a3b": Qwen38FlashNextAdapter,
     "deepseek-v3": DeepSeekV3Adapter,
     "DeepseekV3ForCausalLM": DeepSeekV3Adapter,
 }
@@ -58,11 +61,21 @@ def resolve_adapter_name(recipe: dict, config: Optional[dict] = None) -> str:
     cfg = config or {}
     # Weak auto-detect (optional); prefer explicit recipe.adapter.
     mt = str(cfg.get("model_type") or cfg.get("architectures") or "").lower()
+    mt_compact = mt.replace("_", "").replace("-", "")
+    if "kimi_k3" in mt or mt == "kimi_k3" or "kimik3forconditionalgeneration" in mt_compact:
+        return "kimi_k3"
     if "kimi" in mt or "moonshot" in mt:
         return "kimi_k3"
     tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
     mt2 = str(tc.get("model_type") or "").lower()
-    if "qwen4_exp" in mt or "qwen4_exp" in mt2 or "qwen4exp" in mt.replace("_", ""):
+    if (
+        "qwen4_exp" in mt
+        or "qwen4_exp" in mt2
+        or "qwen4exp" in mt.replace("_", "")
+        or "qwen4_moe" in mt
+        or "qwen4_moe" in mt2
+        or "qwen4moe" in mt.replace("_", "")
+    ):
         return "qwen3_8_flash_next"
     if "deepseek_v3" in mt or "deepseekv3" in mt.replace("_", ""):
         return "deepseek_v3"
