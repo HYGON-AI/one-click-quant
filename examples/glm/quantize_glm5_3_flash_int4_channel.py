@@ -16,11 +16,6 @@ GLM-5.3-Flash 官方 FP8 (E4M3 blockwise 128x128) 模型 → 混合精度落盘�
     router / vision / linear-attn 5 门控 / kv_b_proj / indexer 其它)
     原样透传
 
-覆盖范围对齐 iter_0033200_fixclamp_HF_int4 (私有 w4a8_int 格式) 但字节格式
-改用 compressed-tensors 标准, 可被 vllm.glm53flash 分支的
-CompressedTensorsW4A8Int8MoEMethod + CompressedTensorsW8A8Int8MoEMethod
-双 loader 原生识别加载.
-
 关键公式来源
 ============
 INT4 对称量化公式对齐 utils/MoE-Quant/src/quant_utils.py:94-116
@@ -213,9 +208,8 @@ def is_indexer_int8_target(name: str) -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# INT4 路由: layer 3-44 的 routed experts (与 iter_0033200 覆盖范围对齐).
-# layer 0-2 是 dense MLP, layer 45 是 MTP (MoE experts 保 INT8 —— 对齐
-# iter_0033200 config 的 moe_int8_layers: [45]).
+# INT4 路由: layer 3-44 的 routed experts.
+# layer 0-2 是 dense MLP, layer 45 是 MTP (MoE experts 保 INT8).
 # 命名前缀兼容 "model.layers." 与 "model.language_model.layers." (GLM 特有).
 # --------------------------------------------------------------------------- #
 
@@ -1044,7 +1038,7 @@ def main() -> None:
             "layer 3-44 are quantized to W4A8 (pack-quantized, int32-packed); all "
             "other quantization targets (layer 45 MTP experts / shared_experts / "
             "dense MLP / MLA 4 projections / linear-attn qkvo / DSA indexer) go to "
-            "W8A8 (int-quantized). Layout aligned 1:1 with iter_0033200 coverage."
+            "W8A8 (int-quantized)."
         ),
         formatter_class=ArgumentDefaultsHelpFormatter,
     )
@@ -1100,7 +1094,7 @@ def main() -> None:
             "kv_a_proj_with_mqa / o_proj) from FP8 to BF16 instead of quantizing "
             "to INT8. Default: True — required for vLLM / SGLang GLM5-Next inference. "
             "Use --no-mla-to-bf16 to quantize these 4 projections to INT8 W8A8 "
-            "(needs custom inference kernels; matches iter_0033200 layout)."
+            "(needs custom inference kernels)."
         ),
     )
     parser.add_argument(
@@ -1120,8 +1114,7 @@ def main() -> None:
         default="full",
         help=(
             "When --linear-attn-int8 is enabled: 'full' covers all 9 KDA projections "
-            "(q/k/v/o + b/f_a/g_a/f_b/g_b); 'qkvo' only q/k/v/o_proj (matches "
-            "iter_0033200 layout). No effect when --linear-attn-int8 is False."
+            "(q/k/v/o + b/f_a/g_a/f_b/g_b); 'qkvo' only q/k/v/o_proj. No effect when --linear-attn-int8 is False."
         ),
     )
     parser.add_argument(

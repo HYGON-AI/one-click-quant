@@ -4,7 +4,7 @@
 GLM-5.3 (GlmMoeDsaForCausalLM) BF16 / FP8 -> 混合精度 INT4/INT8 W4A8+W8A8 转换脚本
 (RTN, 无数据集校准; compressed-tensors 双 config_groups)
 
-量化范围与 GLM-5.3-Flash-CHANNEL-INT4-w4a8-v3-same-as-iter_0033200
+量化范围与 GLM-5.3-Flash-CHANNEL-INT4-w4a8
 (quantize_glm5_3_flash_int4_channel.py --no-mla-to-bf16 --linear-attn-int8
  --kda-int8-scope qkvo --indexer-int8) 一一对应, 换到 GLM-5.3 的结构上:
 

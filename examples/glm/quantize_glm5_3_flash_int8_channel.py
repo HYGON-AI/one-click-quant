@@ -124,7 +124,7 @@ def is_mla_bf16_target(name: str) -> bool:
 # 的 per-shard scale 拼接由 compressed-tensors 自动处理.
 #
 # 按 --kda-int8-scope 拆成两组:
-#   QKVO: q/k/v/o_proj 4 类 (与 iter_0033200 对齐时只量化这 4 类)
+#   QKVO: q/k/v/o_proj 4 类
 #   GATE: b/f_a/g_a/f_b/g_b_proj 5 类 (scope="full" 时也量化, "qkvo" 时保 BF16)
 _LINEAR_ATTN_INT8_QKVO_SUFFIXES = (
     ".self_attn.q_proj.weight",
@@ -147,7 +147,7 @@ def is_linear_attn_int8_target(name: str, scope: str = "full") -> bool:
 
     scope:
       "full" — q/k/v/o + 5 门控 proj 都算 (与原 --linear-attn-int8 行为一致)
-      "qkvo" — 只 q/k/v/o_proj, 5 门控 proj 保 BF16 (与 iter_0033200 对齐)
+      "qkvo" — 只 q/k/v/o_proj, 5 门控 proj 保 BF16
     """
     if any(name.endswith(sfx) for sfx in _LINEAR_ATTN_INT8_QKVO_SUFFIXES):
         return True
@@ -276,7 +276,7 @@ def convert_one_file(
             channelwise. 默认 False 保持与原 FP8 布局一致.
         kda_int8_scope: "full" (默认) 时 linear_attn_int8=True 覆盖全部 9 类
             (q/k/v/o + b/f_a/g_a/f_b/g_b); "qkvo" 时只覆盖 q/k/v/o 4 类,
-            5 门控 proj 保 BF16 (与 iter_0033200 对齐). linear_attn_int8=False
+            5 门控 proj 保 BF16. linear_attn_int8=False
             时此参数无效.
         indexer_int8: True 时, 12 个 DSA 层 (full_attn_layers=[3,7,...,43] +
             MTP 45) 的 self_attn.indexer.wq_b/wk 从源 BF16 就地量化为 INT8
@@ -564,7 +564,7 @@ def build_ignore_list(
     #   QKVO (q/k/v/o + 融合前 qkv_proj/fused_qkvbfg_a_proj 白名单名):
     #     linear_attn_int8=True 时永远从 ignore 移出.
     #   GATE (b/f_a/f_b/g_a/g_b): kda_int8_scope="full" 时移出,
-    #     "qkvo" 时保留在 ignore (对齐 iter_0033200).
+    #     "qkvo" 时保留在 ignore.
     # 注: fused_qkvbfg_a_proj / qkv_proj 是官方 config.json 里的 "融合前"
     # 白名单名, 实际 checkpoint 张量分别叫 q/k/v/b/f_a/g_a_proj, 由 vLLM
     # 加载时合成; 它们随 QKVO 分组走.
@@ -610,7 +610,7 @@ def build_ignore_list(
         ignore.extend(_LINEAR_ATTN_PROJ_QKVO)
         ignore.extend(_LINEAR_ATTN_PROJ_GATE)
     elif kda_int8_scope == "qkvo":
-        # QKVO 走 INT8, GATE 仍保 BF16 (对齐 iter_0033200)
+        # QKVO 走 INT8, GATE 仍保 BF16
         ignore.extend(_LINEAR_ATTN_PROJ_GATE)
     # kda_int8_scope=="full": QKVO + GATE 都走 INT8, 两组都不 ignore
 
@@ -622,7 +622,7 @@ def build_ignore_list(
     ])
 
     # Lightning Indexer: 默认整棵 BF16; indexer_int8=True 时只 ignore
-    # wq_b/wk 之外的子模块, 让 wq_b/wk 走 INT8 (对齐 iter_0033200).
+    # wq_b/wk 之外的子模块, 让 wq_b/wk 走 INT8.
     # 注: vLLM 侧 wq_b 可直接加载 INT8; wk 需自行补 loader patch
     # (attention.py:259-266 wk_weights_proj 目前硬编码 quant_config=None).
     if indexer_int8:
@@ -995,8 +995,7 @@ def main() -> None:
             "When --linear-attn-int8 is enabled, choose which KDA projections "
             "to quantize. 'full' (default) covers all 9 (q/k/v/o + "
             "b/f_a/g_a/f_b/g_b). 'qkvo' only covers q/k/v/o_proj (4 per "
-            "layer), keeping the 5 gate projections in BF16 — matches the "
-            "iter_0033200 quantization layout. No effect when "
+            "layer), keeping the 5 gate projections in BF16. No effect when "
             "--linear-attn-int8 is False."
         ),
     )
@@ -1015,9 +1014,7 @@ def main() -> None:
             "vLLM loader patch on this glm53flash branch — attention.py:"
             "259-266 hardcodes quant_config=None for wk_weights_proj, and "
             "model.py:1140-1167 _try_load_fp8_indexer_wk only recognizes "
-            "FP8 weight_scale_inv. Enable this only after you have that "
-            "patch ready, or use it purely to reproduce iter_0033200's "
-            "on-disk layout."
+            "FP8 weight_scale_inv. Enable this only after you have that patch ready."
         ),
     )
     args = parser.parse_args()
