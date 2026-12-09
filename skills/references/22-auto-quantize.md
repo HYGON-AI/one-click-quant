@@ -262,7 +262,16 @@ AutoQuantize 已调用 ModelOpt 的全局 ILP。在 `moe-quant-v2` 的 `utils/au
 
 原生 ILP 在大小预算内尽量降低敏感度代理。速度目标另外根据实际形状与位宽测量，因为 W4 内核的拆包、布局转换和融合方式会改变耗时，同一层在 prefill 与 decode 下也可有不同结果。如果 W8 实测更快，且改用 W8 后仍符合位宽及敏感度约束，速度求解可选 W8。两份计划可能相同，此时复用同一产物。
 
-**取热点与调用次数。** 从 InfraFlow 的 `hcu-infer-analyze` 及 `profile-analyze` 复用已验证的归因、rank、phase、`operators[].key/calls/attributed_us/in_hot_set`。先测累计墙钟贡献高或逻辑 FLOPs 高的投影。用实际调用链将 key 映射到 AutoQuantize 的完整 group 名。M/N/K 取 TP 后本 rank 的实际形状；MoE 取路由命中的专家和实际 token 数。各 phase 取代表性 rank，prefill/decode 按业务频率加权。对每次物理调用列出内部所有 GEMM 的 [M,N,K]（batch/grouped 按实际矩阵计），逻辑 FLOPs 为 `calls × Σ2MNK`。同一融合调用需要共同定宽的组放进一个 bundle。单 key 聚合了不同层时，有归因证据才可按调用数拆分。无法归因的组保留在原计划。
+**取热点与调用次数。** 按 [04 §3.1.1](04-verify-eval.md#311-服务适配与冒烟) 确认目标服务。在相同模型、并行配置和固定业务负载上用目标引擎的 PyTorch Profiler 预热后采集，导出单 rank Chrome Trace。分别采 prefill 和 decode 窗口，或依据原始时间戳给出各窗口边界。已有符合求解器契约的 profile 时可以直接导入。
+
+```bash
+python3 "$QUANT_SKILL/scripts/profile_kernel_trace.py" --trace "$WORK/prefill-rank0.json.gz" \
+  --rank 0 --out "$WORK/prefill-profile.json"
+```
+
+还未采集时可传 `--capture "$WORK/trace-command.json"`。命令对象格式见 [04 §3.1.1](04-verify-eval.md#311-服务适配与冒烟)，由 Agent 按实际引擎填写，执行预热、开启 Profiler、发送固定负载、停止 Profiler 并生成 `--trace` 指向的文件。也可将采集命令放进临时服务的 `run`。`--start-us` 和 `--end-us` 可截取 trace 内的观测窗口。输出记录原始 trace 指纹、rank、设备内核调用次数、截断次数和 `device_us`（设备事件耗时之和，可能含并行重叠）。原始导入按设备和内核名聚合，`attribution_status` 为 `unlinked`，需要 runtime hook 或调用链证据才能用于后续求解。
+
+先测累计设备耗时高或逻辑 FLOPs 高的投影。用实际调用链将 key 映射到 AutoQuantize 的完整 group 名。M/N/K 取 TP 后本 rank 的实际形状，MoE 取路由命中的专家和实际 token 数。各 phase 取代表性 rank，prefill/decode 按业务频率加权。对每次物理调用列出内部所有 GEMM 的 [M,N,K]（batch/grouped 按实际矩阵计），逻辑 FLOPs 为 `calls × Σ2MNK`。同一融合调用需要共同定宽的组放进一个 bundle。单 key 聚合了不同层时，有归因证据才可按调用数拆分。无法归因的组保留在原计划。
 
 **在目标设备跑算子。** 按相同本地 shape、stride、并行方式、输入/输出 dtype、路由分布、epilogue 比较原精度、逐通道 W4A8/W8A8。包括运行时动态 A8、scale 和必要的在线变换。预先完成离线权重打包；先核实算子数值及实际分发。优先运行绑定的 LightOp / hipBLASLt / rocBLAS 或引擎已有 benchmark。需调用引擎层时，Agent 在任务 checkout 为其已有推理入口写薄适配器，在目标容器中运行以下命令。客户只需给模型、目标环境和业务负载。适配器由实际模型/后端决定。
 
@@ -273,7 +282,7 @@ PYTHONPATH="$WORK${PYTHONPATH:+:$PYTHONPATH}" python3 "$QUANT_SKILL/scripts/benc
 
 `task_bench:prepare(case, precision)` 放在 `$WORK/task_bench.py` 中。工厂加载/准备一次权重、输入及路由，返回零参数函数，一次调用对应一整个已映射算子。CUDA API 在 DTK PyTorch 上使用；函数在当前设备和 stream 完成工作，辅助 stream 须先 join。本入口测单 rank 本地算子；跨 rank 同步/通信留给服务实测。case 的 hardware 字段使用 `torch.cuda.get_device_name()` 实际返回值。case JSON 提供 `target`（下例五项）、`layout_id`（含权重/激活格式、stride、融合及路由标识）、`gemms` 及 `expected_kernels`。后者按 `original`、`4`、`8` 列出从实际引擎确认的特异内核正则，第一条匹配实际 GEMM 主内核，其余覆盖独立 A8 或必要的融合内核。核名无法分辨精度时，须进一步取证，本入口只对分发可区分的路径做性能求解。缺乏支持的位宽省略。脚本先预热，单独检查 profiler 分发，再在关闭 profiler 的情况下用设备事件重复计时。已有 benchmark 可直接转换为相同 JSON 契约，保留原始日志引用：`target, layout_id, gemms, measurements`，同时存实际设备名 `device`。每条 measurement 含捕获的内核列表 `kernel`、其中的 GEMM 主内核列表 `compute_kernels` 和重复测量的 `samples_us`。
 
-**把读到的证据交给整数规划。** 下例是 `measurements.json` 的字段示意。路径相对于该文件，哈希来自对应文件的原始字节，window 指向 InfraFlow `profile-analyze` 输出。一个 window 只选一个代表 rank；可为另一 phase 添加独立 window。`weight` 表示每个业务周期内该观测窗口的重复次数。使用相同样本权重，使不同长度窗口可比。
+**把读到的证据交给整数规划。** 下例是 `measurements.json` 的字段示意。路径相对于该文件，哈希来自对应文件的原始字节，window 指向归一化后的 profile 输出。一个 window 只选一个代表 rank，可为另一 phase 添加独立 window。`weight` 表示每个业务周期内该观测窗口的重复次数。使用相同样本权重，使不同长度窗口可比。
 
 ```json
 {

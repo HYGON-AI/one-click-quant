@@ -4,7 +4,7 @@ description: >-
   one-click-quant 仓库的一键量化使用指南，覆盖量化历史适配判定、Dense/MoE/超大模型链路、
   已适配方案菜单、客户自提评估、未适配推荐、llmc/examples/MoE-Quant 三类路径、
   模型准备、量化执行、preprocess（QuaRot/AWQ/Smooth 可开条件）、scheme 扩展、
-  极致量化、逐层混合 W4A8/W8A8、教师轨迹 KL 快筛、量化覆盖汇总、HumanEval 验收（pass@1 掉点不超过 1 个百分点）、精度调优排查。
+  极致量化、逐层混合 W4A8/W8A8、目标服务适配、Trace、配方迭代与教师轨迹 KL 快筛、量化覆盖汇总、HumanEval 验收（pass@1 掉点不超过 1 个百分点）、精度调优排查。
   当涉及 one-click-quant、新模型、未适配模型、已适配模型、量化方案推荐、客户自定义方案评估、
   模型量化方法推荐、method-model-map、preprocess 是否需要、main.py、llmc、examples、MoE-Quant、
   slimquant、--scheme、--alg、model_free_ptq、preprocess recipe、adapter、quant_templates.yaml、
@@ -27,7 +27,13 @@ description: >-
 4. 按用户指定或确认的方案执行。需要扩展时，在任务 checkout 主动实现并先做冒烟，再全量生成权重。未适配 >500 GB 按 `00` 的超大规则。
 
 
-允许 W4A8/W8A8 混合且选择极致量化时，按 [22 §9](references/22-auto-quantize.md) 盘点遗漏角色、生成精确逐模块目标、核对目标后端。目标海光设备与负载具备时按 [22 §10](references/22-auto-quantize.md) 复用 Prof 热点、实测 GEMM 并细化原生 ILP。多候选按 [04 §3.4](references/04-verify-eval.md) 用同前缀教师 KL 快筛，入围产物再做 HumanEval。
+## Agent 执行入口
+
+使用本仓脚本完成流程。用户给了可用服务或容器时直接复用。只有镜像时，按 [01](references/01-env-docker.md) 准备环境，用实际模型和量化加载入口启动服务，再按 [04 §3.1.1](references/04-verify-eval.md#311-服务适配与冒烟) 核对模型身份、TP 和量化分发。模型加载失败时，按该节定位和适配后复跑冒烟。
+
+- 普通量化按已确认配方构建，检查产物和模块覆盖，启动候选并用 EvalScope 验收。超线时按 `05` 定位并迭代。
+- 极致量化按 [22 §9](references/22-auto-quantize.md) 生成逐模块目标。用户有性能目标且提供目标硬件和负载时，按 [22 §10](references/22-auto-quantize.md) 采集或导入 Trace，再用实测 GEMM 细化位宽计划。
+- 有多个配方时，复用固定 BF16 教师轨迹，用 [`quant_agent.py round`](scripts/quant_agent.py) 执行单项改动、构建、校验、同口径 KL 复测和选优，见 [04 §3.4](references/04-verify-eval.md#34-固定轨迹的-kl-快筛)。在授权范围内清理淘汰权重，保留各轮证据。入围产物做长生成检查和 EvalScope HumanEval 验收。
 
 ## 执行
 
@@ -57,7 +63,7 @@ description: >-
 |---|---|
 | 适配判定、方案菜单、新模型选型与量化工程扩展（`00`） | 执行仓库以外的上游框架维护 |
 | 可执行命令与 scheme/alg 选择 | 集群调度、HF 账号、模型下载 |
-| preprocess / MoE-Quant / scheme 扩展点 | 评测平台、推理服务运维 |
+| preprocess / MoE-Quant / scheme 扩展点、任务服务与 Trace | 长期推理服务运维 |
 | 产物契约和 HumanEval 验收（相对 BF16 基线掉点 ≤ 1 个百分点，见 `04`） | 「可行方案」≠ 自动精度合格 |
 | 量化覆盖汇总（角色表及按需明细，见 `04` §2.1） | 匹配评分阶段的权重覆盖预测 |
 | AutoQuantize 计划生成 → `plan_to_scheme.py` → 普通角色方案或极致模式精确模块组（`22`） | 把 plan / Top-10 当已量化产物；跳过 scheme 转换；未注册 EP 却开 `--parallel ep` |

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refine an AutoQuantize plan using InfraFlow profile counts and measured GEMM timings."""
+"""Refine an AutoQuantize plan using device profile counts and measured GEMM timings."""
 import argparse
 import copy
 import hashlib
@@ -36,7 +36,7 @@ def read_profiles(config, root):
         hashes.add(fingerprint)
         rank = data["ranks"][str(spec["rank"])]
         if data["time_unit"] != "microseconds" or data.get("invalid_device_events"):
-            raise ValueError(f"{name}: expected valid profile-analyze device timings")
+            raise ValueError(f"{name}: expected valid device timings in microseconds")
         weight = positive(spec.get("weight", 1), "window weight")
         result[name] = ({op["key"]: op for op in rank["operators"]}, weight, fingerprint, spec["rank"])
     return result
