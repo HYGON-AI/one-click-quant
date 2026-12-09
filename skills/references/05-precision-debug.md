@@ -5,7 +5,7 @@
 
 ## 何时进本文
 
-产物已过 `04` 契约 / dtype，但精度未达标（或客户要继续降低误差）。先确认评测可比（同结构、同 wikitext 封装参数），再：
+产物已过 `04` 契约 / dtype，但精度未达标（或客户要继续降低误差）。先确认模型结构一致、BF16 基线与量化候选按相同 HumanEval 设置评测，再选择对应升级路径。
 
 | 类型 | 升级顺序 |
 |------|----------|
@@ -13,14 +13,7 @@
 | MoE | `00` F2 |
 | 超大 | `00` 超大规则（禁 llmc；Dense 超大不支持；MoE 走 F2） |
 
-测 PPL / 算差：
-
-```bash
-python3 main.py --lm-eval "pretrained=<量化产物真实目录>,tensor_parallel_size=2,dtype=auto,gpu_memory_utilization=0.6"
-python3 ./skills/scripts/report_ppl_delta.py --baseline-ppl <PPL_b> --quant-ppl <PPL_q>
-```
-
-做 ignore 的 A/B 时评测参数必须不变。
+按 `04` §3.2 复测 HumanEval pass@1，保持基线、题库、生成和判分设置一致。WikiText PPL 可按 §3.3 补做诊断。
 
 ## 定位：用 `--analysis`，不用猜
 

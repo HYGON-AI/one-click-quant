@@ -23,6 +23,8 @@ from __future__ import print_function
 import argparse
 import csv
 import json
+import operator
+from functools import reduce
 import os
 import re
 import struct
@@ -46,11 +48,16 @@ AUX_SUFFIXES = (
     "weight_scale_inv",
 )
 
-ROLE_ORDER = ("attn", "mlp", "visual", "lm_head", "embed", "norm", "other")
+ROLE_ORDER = ("attn", "mlp", "shared_expert", "routed_expert", "visual", "lm_head",
+              "markov_head", "markov_embed", "embed", "norm", "other")
 
 # tensor name -> role（先匹配者优先）
 _ROLE_RULES = (
     ("visual", ("visual", "vision_tower", "vision_model", ".vision.")),
+    ("markov_head", ("markov_head.head.",)),
+    ("markov_embed", ("markov_head.embed.",)),
+    ("shared_expert", (".shared_expert.", ".shared_experts.")),
+    ("routed_expert", (".experts.", ".routed_experts.")),
     ("lm_head", ("lm_head",)),
     ("embed", ("embed_tokens", "embedding", "wte", "tok_embeddings")),
     ("norm", ("layernorm", "layer_norm", "rms_norm", ".norm.", "final_norm")),
@@ -128,8 +135,7 @@ def _list_shards(directory):
     return cands, None, warns
 
 
-def collect_tensors(directory):
-    # type: (str) -> Tuple[Dict[str, str], List[str]]
+def collect_tensors(directory, shapes=None):
     """扫描目录全部权重张量 -> {name: dtype}；跳过 aux / metadata。"""
     d = os.path.abspath(directory)
     shards, _wm, warns = _list_shards(d)
@@ -153,6 +159,8 @@ def collect_tensors(directory):
                 continue
             # weight_packed 保留原名；规范化键另算
             out[name] = str(dtype)
+            if shapes is not None:
+                shapes[name] = meta.get("shape")
     if not out:
         warns.append("WARN: {}: 未扫到任何权重张量".format(directory))
     return out, warns
@@ -179,6 +187,8 @@ def module_path(name):
 def classify_role(name):
     # type: (str) -> str
     n = name.lower()
+    if canonical_key(n) == "head.weight":
+        return "lm_head"
     for role, needles in _ROLE_RULES:
         for nd in needles:
             if nd in n:
@@ -192,7 +202,7 @@ def precision_label(name, dtype):
         return "INT8"
     if dtype == "I32":
         if name.endswith("weight_packed") or "weight_packed" in name:
-            return "INT4-packed"
+            return "I32-packed (bits unknown)"
         return "I32"
     if dtype.startswith("F8"):
         return "FP8"
@@ -203,6 +213,27 @@ def precision_label(name, dtype):
     if dtype == "F32":
         return "FP32"
     return dtype
+
+
+def artifact_precision(name, dtype, stored, source_shape, source_dtype):
+    label = precision_label(name, dtype)
+    if dtype not in ("I8", "U8", "I32"):
+        return label
+    if dtype == "I32" and not name.endswith("weight_packed"):
+        return label
+    # Only a floating source with an aligned logical matrix supplies a known shape.
+    if (source_dtype in FLOAT_DTYPES or source_dtype.startswith("F8")) and stored and source_shape:
+        if stored == source_shape and dtype in ("I8", "U8"):
+            return "INT8"
+        if len(stored) == len(source_shape):
+            changes = [(a, b) for a, b in zip(source_shape, stored) if a != b]
+            if len(changes) == 1:
+                logical, packed = changes[0]
+                storage_bits = 32 if dtype == "I32" else 8
+                for bits in (4, 8):
+                    if logical > packed > 0 and logical * bits == packed * storage_bits:
+                        return "INT{}-packed".format(bits)
+    return "{} (bits unknown)".format(dtype)
 
 
 def is_float_dtype(dtype):
@@ -353,8 +384,7 @@ def is_primary_weight_key(key):
     return key.endswith(".weight")
 
 
-def build_rows(src_tensors, art_tensors, compiled_ignore):
-    # type: (Dict[str, str], Dict[str, str], Sequence[Tuple[str, object]]) -> Tuple[List[dict], Dict[str, list], Dict[str, list]]
+def build_rows(src_tensors, art_tensors, compiled_ignore, src_shapes=None, art_shapes=None):
     """对齐键并生成明细行；返回 (全量 rows, 全量 by_role, 主权重 by_role)。"""
     src_by_key = _index_by_canonical(src_tensors)
     art_by_key = _index_by_canonical(art_tensors)
@@ -373,7 +403,9 @@ def build_rows(src_tensors, art_tensors, compiled_ignore):
         mod = module_path(name_for_role)
         ignored = matches_ignore(mod, compiled_ignore)
         src_prec = precision_label(src_name, src_dtype) if src_dtype else "-"
-        art_prec = precision_label(art_name, art_dtype) if art_dtype else "-"
+        shape = (src_shapes or {}).get(src_name)
+        art_shape = (art_shapes or {}).get(art_name)
+        art_prec = artifact_precision(art_name, art_dtype, art_shape, shape, src_dtype) if art_dtype else "-"
         still_float = (
             "yes"
             if art_dtype and is_float_dtype(art_dtype)
@@ -396,6 +428,8 @@ def build_rows(src_tensors, art_tensors, compiled_ignore):
                 else ("src" if src_dtype else "artifact")
             ),
         }
+        row["src_shape"] = shape
+        row["src_numel"] = reduce(operator.mul, shape, 1) if shape is not None else None
         rows.append(row)
         by_role.setdefault(role, []).append(row)
         if is_primary_weight_key(key):
@@ -482,6 +516,8 @@ def write_detail(path, rows):
         "key",
         "role",
         "src_name",
+        "src_shape",
+        "src_numel",
         "src_dtype",
         "src_precision",
         "artifact_name",
@@ -508,6 +544,29 @@ def write_detail(path, rows):
         raise ValueError("--detail 须以 .csv 或 .json 结尾，得到: {}".format(path))
 
 
+def verify_planned_weights(rows, plan, aliases):
+    """Check storage for searched projections. Aliases map plan targets to canonical tensor keys."""
+    bits = plan.get("module_bits")
+    if plan.get("schema") != "one-click-quant.auto_quantize" or not isinstance(bits, dict) or not bits:
+        raise ValueError("Expected AutoQuantize module_bits")
+    if not isinstance(aliases, dict) or set(aliases) - set(bits):
+        raise ValueError("Module map contains targets outside the plan")
+    inventory = {row["key"]: row["artifact_precision"] for row in rows}
+    issues = []
+    for module, width in sorted(bits.items()):
+        if type(width) is not int or width not in (4, 8):
+            raise ValueError("Invalid weight bits: {}".format(module))
+        keys = aliases.get(module, [module + ".weight"])
+        if not isinstance(keys, list) or not keys or not all(isinstance(k, str) and k for k in keys):
+            raise ValueError("Expected a non-empty list of canonical tensor keys for " + module)
+        accepted = ("INT4-packed",) if width == 4 else ("INT8", "INT8-packed")
+        for key in keys:
+            found = inventory.get(key, "missing")
+            if found not in accepted:
+                issues.append("{} -> {}: expected W{}, found {}".format(module, key, width, found))
+    return issues
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description="Report quant coverage (role summary; optional full detail)."
@@ -519,7 +578,12 @@ def parse_args(argv=None):
         default=None,
         help="可选：写出全量明细路径（.csv 或 .json）",
     )
-    return p.parse_args(argv)
+    p.add_argument("--verify-plan", help="Check storage bit widths against an AutoQuantize plan")
+    p.add_argument("--module-map", help="Optional JSON mapping plan module to canonical checkpoint keys")
+    args = p.parse_args(argv)
+    if args.module_map and not args.verify_plan:
+        p.error("--module-map requires --verify-plan")
+    return args
 
 
 def main(argv=None):
@@ -537,8 +601,10 @@ def main(argv=None):
 
     warns = []  # type: List[str]
     try:
-        src_tensors, w1 = collect_tensors(src)
-        art_tensors, w2 = collect_tensors(artifact)
+        src_shapes = {}
+        src_tensors, w1 = collect_tensors(src, src_shapes)
+        art_shapes = {}
+        art_tensors, w2 = collect_tensors(artifact, art_shapes)
     except ValueError as e:
         print("ERROR: {}".format(e), file=sys.stderr)
         return 2
@@ -556,7 +622,7 @@ def main(argv=None):
         )
         print()
 
-    rows, _by_role_all, by_role = build_rows(src_tensors, art_tensors, compiled)
+    rows, _by_role_all, by_role = build_rows(src_tensors, art_tensors, compiled, src_shapes, art_shapes)
     # 角色汇总默认只统计 *.weight，避免 bias 等把「仍浮点」打成 partial
     summaries = []  # type: List[dict]
     for role in ROLE_ORDER:
@@ -602,6 +668,24 @@ def main(argv=None):
         print()
         print("detail: {}".format(os.path.abspath(args.detail)))
 
+    if args.verify_plan:
+        try:
+            with open(args.verify_plan, encoding="utf-8") as stream:
+                plan = json.load(stream)
+            aliases = {}
+            if args.module_map:
+                with open(args.module_map, encoding="utf-8") as stream:
+                    aliases = json.load(stream)
+            issues = verify_planned_weights(rows, plan, aliases)
+        except (OSError, ValueError) as error:
+            print("ERROR: {}".format(error), file=sys.stderr)
+            return 2
+        if issues:
+            print("Planned weight checks failed: {} (first 10)".format(len(issues)), file=sys.stderr)
+            for issue in issues[:10]:
+                print(issue, file=sys.stderr)
+            return 2
+        print("Plan weight storage matched: {} modules".format(len(plan["module_bits"])))
     return 0
 
 

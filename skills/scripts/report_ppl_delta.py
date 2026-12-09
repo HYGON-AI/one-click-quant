@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""根据两侧 word_perplexity 打印 ΔPPL / ΔNLL，并标注精度是否合格。
+"""根据两侧 word_perplexity 打印 ΔPPL / ΔNLL 诊断值。
 
-定义（与 skills/references/04-verify-eval.md §3.2 一致）：
+定义（见 skills/references/04-verify-eval.md §3.3）：
   PPL   = lm_eval wikitext 的 word_perplexity
   ΔPPL  = PPL_q - PPL_b
   ΔNLL  = ln(PPL_q) - ln(PPL_b)   # nats
-  precision_ok 当且仅当 ΔNLL < 0.1
+  诊断脚本的旧版 precision_ok 字段在 ΔNLL < 0.1 时为 yes。量化验收见 §3.2。
 
 用法：
   python3 ./skills/scripts/report_ppl_delta.py --baseline-ppl 18.35 --quant-ppl 19.10
@@ -29,7 +29,7 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description=(
             "Print ΔPPL / ΔNLL from baseline/quant word_perplexity; "
-            "precision_ok iff ΔNLL < %.2f." % DNLL_OK
+            "legacy diagnostic precision_ok iff ΔNLL < %.2f. Use HumanEval for acceptance." % DNLL_OK
         )
     )
     p.add_argument(

@@ -104,7 +104,7 @@ score = clamp(score_clamp.min, score_clamp.max,  base + Σ factors)
 
 ## 5. 取证标签（脚本推断，非 yaml）
 
-打分前由 `score_quant_methods.py` 从 `config.json` / 权重线索生成：`topology`、`is_vl`、`weight`、`size_gb`、`examples_hits`（strong/weak）、`moe_adapter`、`yaml_schemes`。可用 CLI 覆盖：`--size-gb`、`--weight`、`--has-history`、`--target`。
+打分前由 `score_quant_methods.py` 从 `config.json` / 权重线索生成：`topology`、`is_vl`、`weight`、`size_gb`、`examples_hits`（strong/weak）、`moe_adapter`、`yaml_schemes`。可用 CLI 覆盖 `--size-gb`、`--weight`、`--has-history`、`--target`。Pilot 手册与执行工程分离时传 `--quant-root`，使 examples、模板和运行脚本线索来自实际 checkout。
 
 ## 6. 与其它文档
 
@@ -114,4 +114,4 @@ score = clamp(score_clamp.min, score_clamp.max,  base + Σ factors)
 | `score_rubric.yaml` | **分值唯一来源** |
 | `06` | 客户侧：方法对照 + 强制按匹配度列表 |
 | `00` 阶段 D | 取证后必须跑打分并展示 |
-| `04` | 精度 ΔNLL；与匹配度无关 |
+| `04` | HumanEval 精度验收 |

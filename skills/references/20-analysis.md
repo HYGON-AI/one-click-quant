@@ -6,9 +6,9 @@
 > **不要与 AutoQuantize 混淆**：`--analysis` 是量化后/旁路的层诊断（ignore / AWQ 线索）；
 > 事前自动分配 INT4/INT8 位宽计划 → [22-auto-quantize.md](22-auto-quantize.md)。
 >
-> 此处的 `mse` / `outlier_mse` / `activation_sensi` 是 **`--analysis` 模式名**，用于 ΔNLL 不达标时
+> 此处的 `mse` / `outlier_mse` / `activation_sensi` 是 **`--analysis` 模式名**，用于 HumanEval 掉点超线时
 > **定位敏感层**（见 `05`）。与 `examples/*-MSE.py`（转换脚本旁路的打包自检）不是一回事；
-> 精度门禁只认 PPL/ΔNLL（`04` §3.2），不要求跑 `examples/*-MSE.py`。
+> 精度门禁按 `04` §3.2 的 HumanEval 结果判定。
 
 ## 1. 五种模式
 
@@ -95,7 +95,7 @@ python3 main.py --model <真实模型目录> --save-dir <量化产物目录> \
 - **推荐清单上限是动态的**：`max(5, min(100, Linear 层数 × 10%))`，大模型上会给出上百个候选，
   不可能全塞进 `--ignore` —— 必须自己按 A/B 结果裁剪
 
-> 分析输出只是**层排序候选**，不是精度结论。任何取舍都必须用 `--ignore` 做 A/B 并重测 PPL
+> 分析输出只是**层排序候选**，不是精度结论。任何取舍都必须用 `--ignore` 做 A/B 并重测 HumanEval
 > （`--ignore` 的替换/并集语义见 `03-quant-runbook.md` 第 5 节）。
 
 ## 5. 工具不可用时的降级规则
