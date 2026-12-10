@@ -79,8 +79,10 @@ def search_alpha_awq_ssz(
 
 def _intermediate_act_proxy(down_weight: torch.Tensor) -> torch.Tensor:
     """Weight-only proxy for intermediate activations: |W_down| column max as [1, K]."""
+    w_max = compute_weight_channel_max(down_weight, along="in")
     k = down_weight.shape[1]
-    return torch.ones(1, k, dtype=torch.float32) * compute_weight_channel_max(down_weight, along="in")
+    # Match w_max.device: fused DeviceWeightStore keeps weights on CUDA.
+    return torch.ones(1, k, dtype=torch.float32, device=w_max.device) * w_max
 
 
 class FlexAwqSszTransform(PreprocessTransform):
@@ -174,7 +176,7 @@ class FlexAwqSszTransform(PreprocessTransform):
             a_max = act.float().abs().amax(dim=0) if act.dim() > 1 else act.float().abs()
             scales = make_scales_from_alpha_beta(
                 a_max.cpu(),
-                compute_weight_channel_max(wd, along="in"),
+                compute_weight_channel_max(wd, along="in").cpu(),
                 alpha,
                 0.0,
             )

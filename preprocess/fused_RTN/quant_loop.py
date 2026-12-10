@@ -1,0 +1,872 @@
+"""Fused preprocess -> RTN -> slimquant pack loop.
+
+Two parallel layouts are supported (chosen by the checkpoint adapter):
+
+``expert`` (Kimi-K3.1-Pro)
+    Ranks split the routed experts. rank0 owns every non-expert module plus
+    its expert slice; peers own only their slice.
+
+``layer`` (Qwen3.8-Flash-Next)
+    Routed experts are *fused* rank-3 tensors (``[E, out, in]``), which cannot
+    be split across safetensors keys, so ranks split decoder blocks instead:
+    rank ``r`` owns blocks ``i`` with ``i % world_size == r``.
+
+Per bucket (one decoder block, or the global/MTP bucket on rank0):
+  1. materialise the logical BF16 tensors (MXFP4/FP8 -> BF16);
+  2. QuaRot (LN fuse + Hadamard absorb; empty for Qwen3.8 — HC residual);
+  3. Flex (``flex_awq_ssz`` / ``flex_smooth_quant``, |W| proxy);
+  4. channel-wise RTN for every planned module -> slimquant artifacts
+     (rank-3 fused experts are packed per expert row);
+  5. everything else is written verbatim (norms, biases, vision, ...);
+  6. release the bucket and flush shards by size.
+
+Rank0 then merges ``rank_*`` shards, writes index/config/tokenizer and verifies.
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import logging
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+import torch
+
+from preprocess.fused_RTN import finalize, layer_io, rtn
+from preprocess.fused_RTN import recipe as recipe_mod
+from preprocess.fused_RTN import targets
+from preprocess.fused_RTN import verify as verify_mod
+from preprocess.fused_RTN.context import make_fused_ctx
+from preprocess.fused_RTN.ep_sync import gather_objects, sync_ep_outcome
+from preprocess.fused_RTN.layer_flex import apply_layer_flex
+from preprocess.fused_RTN.layer_quarot import LayerQuaRotSession
+from preprocess.fused_RTN.model_adapters import (
+    load_checkpoint_config,
+    resolve_checkpoint_adapter,
+)
+from preprocess.fused_RTN.moe_quant_path import ensure_moe_quant_on_path
+from preprocess.fused_RTN.naming import LayerNaming
+from preprocess.fused_RTN.source import SafetensorsSource
+from preprocess.fused_RTN.stores import DeviceWeightStore, parse_expert_id
+from preprocess.fused_RTN.writer import ShardWriter
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Runtime:
+    rank: int = 0
+    world_size: int = 1
+    local_rank: int = 0
+    device: torch.device = torch.device("cpu")
+
+
+# ---------------------------------------------------------------------------
+# runtime / distributed
+# ---------------------------------------------------------------------------
+def _dist_env_present() -> bool:
+    return all(k in os.environ for k in ("RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT"))
+
+
+def init_runtime(ns: SimpleNamespace) -> Runtime:
+    torch.set_grad_enabled(False)
+    use_cuda = ns.device in ("cuda", "auto") and torch.cuda.is_available()
+    backend = getattr(ns, "backend", None) or ("nccl" if use_cuda else "gloo")
+
+    if _dist_env_present() and int(os.environ.get("WORLD_SIZE", "1")) > 1:
+        import torch.distributed as dist
+        from datetime import timedelta
+
+        os.environ.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "7200")
+        os.environ.setdefault("TORCH_NCCL_ENABLE_MONITORING", "0")
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend=backend,
+                init_method="env://",
+                timeout=timedelta(hours=6),
+            )
+        rank = dist.get_rank()
+        world = dist.get_world_size()
+        local_rank = int(os.environ.get("LOCAL_RANK", rank))
+    else:
+        rank, world, local_rank = 0, 1, 0
+
+    if use_cuda:
+        torch.cuda.set_device(local_rank)
+        device = torch.device(f"cuda:{local_rank}")
+    else:
+        device = torch.device("cpu")
+    logger.info(
+        "fused_RTN runtime: rank=%s/%s local=%s device=%s backend=%s",
+        rank,
+        world,
+        local_rank,
+        device,
+        backend,
+    )
+    return Runtime(rank=rank, world_size=world, local_rank=local_rank, device=device)
+
+
+def _dist_utils_shim():
+    """The exact surface ``ep_sync`` / the transforms expect."""
+    ensure_moe_quant_on_path()
+    from src import dist_utils  # noqa: WPS433 — MoE-Quant library
+
+    return dist_utils
+
+
+def expert_range_for(num_experts: int, world_size: int, rank: int) -> Optional[Tuple[int, int]]:
+    if world_size <= 1:
+        return None
+    if num_experts <= 0:
+        raise ValueError("EP > 1 requires a model with routed experts")
+    if num_experts % world_size != 0:
+        raise ValueError(
+            f"num_experts={num_experts} not divisible by EP world_size={world_size}"
+        )
+    per = num_experts // world_size
+    return rank * per, (rank + 1) * per
+
+
+def resolve_layout(
+    *,
+    adapter: Any,
+    world_size: int,
+    num_experts: int,
+    requested: str = "auto",
+) -> str:
+    """Pick ``single`` / ``expert`` / ``layer`` parallelism for this checkpoint."""
+    if requested not in ("auto", "expert", "layer"):
+        raise ValueError(f"unknown --ep-layout {requested!r}")
+    if world_size <= 1:
+        return "single"
+    preferred = requested if requested != "auto" else str(
+        getattr(adapter, "ep_layout", "expert")
+    )
+    if preferred == "layer":
+        return "layer"
+    if num_experts <= 0:
+        raise ValueError(
+            "expert-parallel layout needs routed experts; pass --ep-layout layer "
+            "for dense checkpoints"
+        )
+    return "expert"
+
+
+def owned_layers(layer_indices: Sequence[int], world_size: int, rank: int) -> Set[int]:
+    return {i for i in layer_indices if i % world_size == rank}
+
+
+def _release_device_cache(runtime: Runtime) -> None:
+    """Empty the allocator cache and log live/reserved device memory."""
+    if runtime.device.type != "cuda":
+        return
+    torch.cuda.empty_cache()
+    alloc = torch.cuda.memory_allocated() / 1024**3
+    reserved = torch.cuda.memory_reserved() / 1024**3
+    peak = torch.cuda.max_memory_allocated() / 1024**3
+    logger.info(
+        "device mem: alloc=%.2f reserved=%.2f peak=%.2f GiB", alloc, reserved, peak
+    )
+
+
+# ---------------------------------------------------------------------------
+# emit one bucket (layer or global/MTP)
+# ---------------------------------------------------------------------------
+def emit_bucket(
+    *,
+    store: DeviceWeightStore,
+    plan: targets.QuantPlan,
+    bits_map: Dict[str, int],
+    writer: ShardWriter,
+    write_shared: bool = True,
+    round_scale_bf16: bool = True,
+) -> Tuple[int, int]:
+    """RTN-pack planned modules and write the rest of the bucket verbatim.
+
+    ``write_shared=False`` (EP peers) keeps only routed-expert tensors: every
+    rank materialises and transforms the replicated modules so the expert math
+    matches, but only rank0 owns their bytes in the pack (duplicate keys would
+    make the merge fail, exactly like the fused GPTQ pack path).
+    """
+    quantized = 0
+    written = 0
+    for module, bits in bits_map.items():
+        key = plan.emit_weight_key(module)
+        if not store.has(key):
+            # Not owned by this rank (expert slice / other block) — packed elsewhere.
+            continue
+        if not write_shared and parse_expert_id(module) is None:
+            store.pop(key)
+            continue
+        weight = store.get(key)
+        wdtype = str(getattr(plan, "weight_dtype", "int8") or "int8")
+        packed = rtn.pack_slimquant_rtn(
+            weight,
+            bits,
+            round_scale_bf16=round_scale_bf16,
+            chunk_rows=rtn.chunk_rows_for(weight.shape[-1]),
+            weight_dtype=wdtype,
+        )
+        writer.add(
+            {key: packed["weight"], plan.scale_key(module): packed["weight_scale"]},
+            bits_by_module={module: bits},
+        )
+        store.pop(key)
+        del packed
+        quantized += 1
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            label = "fp8" if wdtype == "fp8" else f"{bits}-bit"
+            logger.info(
+                "  packed %s (%s): alloc=%.2f GiB",
+                module,
+                label,
+                torch.cuda.memory_allocated() / 1024**3,
+            )
+
+    for key in list(store.names()):
+        tensor = store.pop(key)
+        if not write_shared and parse_expert_id(key) is None:
+            del tensor
+            continue
+        writer.add({key: tensor})
+        written += 1
+    return quantized, written
+
+
+# ---------------------------------------------------------------------------
+# global (non-layer) tensors: embed / lm_head / norm / vision / MTP head
+# ---------------------------------------------------------------------------
+def write_globals(
+    *,
+    ns: SimpleNamespace,
+    loader: layer_io.LayerLoader,
+    adapter: Any,
+    recipe: Dict[str, Any],
+    text_config: Dict[str, Any],
+    session: Optional[LayerQuaRotSession],
+    flex_names: Sequence[str],
+    plan: targets.QuantPlan,
+    naming: LayerNaming,
+    bits_map: Dict[str, int],
+    writer: ShardWriter,
+    runtime: Runtime,
+    global_keys: Sequence[str],
+    round_scale_bf16: bool,
+) -> int:
+    """Materialise + (optionally) QuaRot/flex + RTN + write every non-layer tensor."""
+    keys = list(global_keys)
+    if not keys:
+        logger.warning("no non-layer tensors found; nothing to write before layers")
+        return 0
+    tensors = loader.materialize(keys)
+    missing = [k for k in keys if k not in tensors]
+    if missing:
+        raise RuntimeError(f"failed to materialise {len(missing)} global keys: {missing[:8]}")
+    loader.release(keys)
+    loader.clear()
+
+    store = DeviceWeightStore(tensors, runtime.device)
+    del tensors
+    logger.info(
+        "globals: %s tensors, %.2f GiB on %s",
+        len(store),
+        store.total_bytes() / 1024**3,
+        runtime.device,
+    )
+
+    ctx = make_fused_ctx(
+        model_dir=ns.model,
+        config={"text_config": text_config, **text_config},
+        recipe=recipe,
+        device=runtime.device,
+        pp_adapter=adapter,
+        rank=runtime.rank,
+        world_size=runtime.world_size,
+        expert_range=(0, 0),
+        active_layer=None,
+        layer_ids=None,
+        naming=naming,
+        owned_layers=None,
+        globals_bucket=True,
+    )
+    if session is not None:
+        session.apply_job_non_layer(store, ctx)
+    if flex_names and _flex_on_globals(recipe):
+        apply_layer_flex(store, ctx, recipe, transform_names=list(flex_names))
+
+    quantized, verbatim = emit_bucket(
+        store=store,
+        plan=plan,
+        bits_map=bits_map,
+        writer=writer,
+        write_shared=True,
+        round_scale_bf16=round_scale_bf16,
+    )
+    writer.flush()
+    logger.info(
+        "globals: quantized=%s verbatim=%s", quantized, verbatim
+    )
+    del store, ctx
+    gc.collect()
+    _release_device_cache(runtime)
+    return quantized + verbatim
+
+
+def _flex_on_globals(recipe: Dict[str, Any]) -> bool:
+    fused = recipe.get("fused") if isinstance(recipe.get("fused"), dict) else {}
+    return bool(fused.get("flex_on_globals", False))
+
+
+# ---------------------------------------------------------------------------
+# per-layer
+# ---------------------------------------------------------------------------
+def run_layer(
+    *,
+    ns: SimpleNamespace,
+    runtime: Runtime,
+    loader: layer_io.LayerLoader,
+    adapter: Any,
+    naming: LayerNaming,
+    recipe: Dict[str, Any],
+    text_config: Dict[str, Any],
+    session: Optional[LayerQuaRotSession],
+    flex_names: Sequence[str],
+    plan: targets.QuantPlan,
+    bits_map: Dict[str, int],
+    writer: ShardWriter,
+    block_idx: int,
+    expert_range: Optional[Tuple[int, int]],
+    round_scale_bf16: bool,
+    size_cache: Optional[Dict[str, int]] = None,
+    layer_budget_bytes: int = 0,
+    write_shared: bool = True,
+) -> Tuple[int, int]:
+    """Pack one decoder block, streaming it in size-bounded groups when needed.
+
+    Qwen3.8-Flash-Next layer 1 carries the PLE n-gram embedding: 128 shards of
+    ``[156250, 2560]`` BF16 = ~100 GiB. Materialising the whole block at once
+    neither fits host RAM nor the device, so the block is split into groups
+    under ``layer_budget_bytes``. That is only allowed when the recipe applies
+    no whole-layer transform (QuaRot / flex need the complete block).
+    """
+    prefix = naming.prefixes[block_idx]
+    keys = sorted(layer_io.logical_tensor_keys(loader.weight_map, prefix))
+    owned = layer_io.restrict_to_owned(
+        keys, prefix=prefix, expert_range=expert_range, parse_expert_id=parse_expert_id
+    )
+    if not owned:
+        return 0, 0
+
+    sizes = layer_io.tensor_sizes(
+        str(ns.model), loader.weight_map, owned, cache=size_cache
+    )
+    groups = layer_io.plan_groups(owned, sizes, budget_bytes=int(layer_budget_bytes))
+    if len(groups) > 1:
+        if session is not None or flex_names:
+            raise ValueError(
+                f"layer {block_idx} needs {sum(sizes.values()) / 1024**3:.1f} GiB but the "
+                f"budget is {int(layer_budget_bytes) / 1024**3:.1f} GiB; streaming a block "
+                "is only safe without whole-layer transforms (QuaRot/flex). Raise "
+                "--layer-budget-gb or drop the transforms."
+            )
+        logger.info(
+            "layer %s: %.1f GiB in %s tensors -> %s streamed group(s)",
+            block_idx,
+            sum(sizes.values()) / 1024**3,
+            len(owned),
+            len(groups),
+        )
+
+    def _run_group(group: Sequence[str]) -> Tuple[int, int]:
+        return _run_layer_group(
+            ns=ns,
+            runtime=runtime,
+            loader=loader,
+            adapter=adapter,
+            naming=naming,
+            recipe=recipe,
+            text_config=text_config,
+            session=session,
+            flex_names=flex_names,
+            plan=plan,
+            bits_map=bits_map,
+            writer=writer,
+            block_idx=block_idx,
+            expert_range=expert_range,
+            round_scale_bf16=round_scale_bf16,
+            group=list(group),
+            write_shared=write_shared,
+        )
+
+    total_q = total_w = 0
+    for group in groups:
+        q, w = _run_group(group)
+        total_q += q
+        total_w += w
+    return total_q, total_w
+
+
+def _run_layer_group(
+    *,
+    ns: SimpleNamespace,
+    runtime: Runtime,
+    loader: layer_io.LayerLoader,
+    adapter: Any,
+    naming: LayerNaming,
+    recipe: Dict[str, Any],
+    text_config: Dict[str, Any],
+    session: Optional[LayerQuaRotSession],
+    flex_names: Sequence[str],
+    plan: targets.QuantPlan,
+    bits_map: Dict[str, int],
+    writer: ShardWriter,
+    block_idx: int,
+    expert_range: Optional[Tuple[int, int]],
+    round_scale_bf16: bool,
+    group: List[str],
+    write_shared: bool = True,
+) -> Tuple[int, int]:
+    owned = list(group)
+    tensors = loader.materialize(owned)
+    loader.release(owned)
+    loader.clear()
+    if not tensors:
+        logger.warning("layer %s: materialised 0 tensors", block_idx)
+        return 0, 0
+
+    host_bytes = sum(t.numel() * t.element_size() for t in tensors.values())
+    logger.info(
+        "layer %s: materialised %s tensors (%.2f GiB host)",
+        block_idx,
+        len(tensors),
+        host_bytes / 1024**3,
+    )
+    store = DeviceWeightStore(tensors, runtime.device)
+    del tensors
+
+    ctx = make_fused_ctx(
+        model_dir=ns.model,
+        config={"text_config": text_config, **text_config},
+        recipe=recipe,
+        device=runtime.device,
+        pp_adapter=adapter,
+        rank=runtime.rank,
+        world_size=runtime.world_size,
+        expert_range=expert_range or (0, 0),
+        active_layer=block_idx,
+        layer_ids={block_idx},
+        naming=naming,
+        owned_layers={block_idx},
+    )
+    if session is not None:
+        session.apply_layer(store, ctx, block_idx)
+    if flex_names:
+        apply_layer_flex(store, ctx, recipe, transform_names=list(flex_names))
+
+    resident_gib = store.total_bytes() / 1024**3
+    quantized, written = emit_bucket(
+        store=store,
+        plan=plan,
+        bits_map=bits_map,
+        writer=writer,
+        write_shared=write_shared,
+        round_scale_bf16=round_scale_bf16,
+    )
+    logger.info(
+        "layer %s: quantized=%s verbatim=%s resident=%.2f GiB (rank=%s)",
+        block_idx,
+        quantized,
+        written,
+        resident_gib,
+        runtime.rank,
+    )
+    del store, ctx
+    gc.collect()
+    _release_device_cache(runtime)
+    return quantized, written
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+def run_fused(ns: SimpleNamespace) -> None:
+    recipe = recipe_mod.load_recipe(ns.preprocess_recipe)
+    transform_names = recipe_mod.validate_recipe(recipe)
+    recipe_mod.assert_tp_one(getattr(ns, "tp_size", 1))
+
+    ensure_moe_quant_on_path()
+
+    model_dir = str(ns.model)
+    raw_cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+    text_config = raw_cfg.get("text_config") or raw_cfg
+    num_layers = int(text_config.get("num_hidden_layers") or 0)
+    num_experts = int(text_config.get("num_experts") or 0)
+    if num_layers <= 0:
+        raise ValueError("text_config.num_hidden_layers is missing/invalid")
+
+    runtime = init_runtime(ns)
+    if runtime.rank == 0:
+        recipe_mod.assert_save_dir_policy(ns.save_dir, overwrite=bool(ns.overwrite_save_dir))
+
+    source = SafetensorsSource(model_dir)
+    weight_map = source.load_index()
+    all_logical = layer_io.logical_source_keys(weight_map)
+
+    config = load_checkpoint_config(model_dir)
+    ckpt_adapter = resolve_checkpoint_adapter(config, model_dir=model_dir)
+    # ``pack_bridge`` writes the pack with ``prepare_config(config, 1)``: EP only
+    # slices routed experts during quantisation, it is not recorded in the
+    # checkpoint metadata (the reference slimquant packs also say ep_size=1).
+    ckpt_adapter.prepare_config(config, 1)
+
+    naming = LayerNaming.from_adapter(ckpt_adapter, num_layers)
+    buckets = naming.bucketize(all_logical)
+    global_keys = sorted(buckets.get(None, []))
+    logger.info(
+        "naming: %s layer prefix(es), %s global tensor(s) (embed/MTP/vision/...)",
+        naming.num_layers,
+        len(global_keys),
+    )
+
+    refs = targets.module_refs_from_keys(all_logical)
+    weight_dtype = str(getattr(ns, "weight_dtype", "int8") or "int8").lower()
+    pack_format = str(getattr(ns, "pack_format", "slimquant") or "slimquant")
+    if weight_dtype == "fp8" and pack_format != "compressed-tensors":
+        raise ValueError(
+            "FP8 weights require --pack-format compressed-tensors "
+            f"(got {pack_format!r})"
+        )
+    plan = targets.build_quant_plan(
+        refs,
+        mq_adapter=ckpt_adapter,
+        user_ignore=ns.ignore,
+        force_int8=ns.force_int8,
+        default_bits=int(ns.bits),
+        activation_bits=int(ns.activation_bits),
+        reconcile_ignore=bool(ns.reconcile_ignore),
+        weight_dtype=weight_dtype,
+    )
+    if not plan.bits:
+        raise ValueError(
+            "no modules selected for quantization: check --ignore / --force_int8 "
+            "and the checkpoint naming"
+        )
+
+    present_modules = sorted({ref.module for ref in refs})
+    bits_buckets: Dict[Optional[int], Dict[str, int]] = plan.bucketize(naming)
+    round_scale_bf16 = bool(
+        getattr(ns, "round_scale_bf16", None)
+        if getattr(ns, "round_scale_bf16", None) is not None
+        else getattr(ckpt_adapter, "round_scale_bf16", True)
+    )
+
+    logger.info(
+        "plan: %s quantized module(s) %s weight_dtype=%s; bare fused experts=%s; "
+        "ignore rules=%s (+%s auto)",
+        len(plan.bits),
+        {f"{k}-bit": v for k, v in plan.counts().items()},
+        plan.weight_dtype,
+        len(plan.bare_modules),
+        len(plan.ignore),
+        len(plan.added_ignore),
+    )
+    for bits in sorted({b for b in plan.bits.values()}):
+        sample = [m for m, b in plan.bits.items() if b == bits][:3]
+        logger.info("  %s-bit examples: %s", bits, sample)
+
+    if ns.dry_run:
+        print(json.dumps(
+            {
+                "quantized_modules": len(plan.bits),
+                "weight_dtype": plan.weight_dtype,
+                "pack_format": pack_format,
+                "bits": {str(k): v for k, v in plan.counts().items()},
+                "fp8_modules": len(plan.bits) if plan.weight_dtype == "fp8" else 0,
+                "int_modules": 0 if plan.weight_dtype == "fp8" else len(plan.bits),
+                "bare_fused_modules": len(plan.bare_modules),
+                "ignore_rules": plan.ignore,
+                "auto_added_ignore": plan.added_ignore,
+                "examples": {str(b): sorted(m for m, x in plan.bits.items() if x == b)[:10]
+                             for b in sorted(set(plan.bits.values()))},
+            },
+            indent=2,
+        ))
+        return
+
+    dist_utils = _dist_utils_shim()
+    if runtime.world_size > 1:
+        dist_utils.barrier()
+    recipe_mod.prepare_save_dir(ns.save_dir, overwrite=bool(ns.overwrite_save_dir))
+    if runtime.world_size > 1:
+        dist_utils.barrier()
+
+    layout = resolve_layout(
+        adapter=ckpt_adapter,
+        world_size=runtime.world_size,
+        num_experts=num_experts,
+        requested=str(getattr(ns, "ep_layout", "auto") or "auto"),
+    )
+    expert_range: Optional[Tuple[int, int]] = None
+    if layout == "expert":
+        expert_range = expert_range_for(num_experts, runtime.world_size, runtime.rank)
+        logger.info(
+            "parallel layout: expert (rank %s owns experts [%s, %s) of %s)",
+            runtime.rank,
+            expert_range[0],
+            expert_range[1],
+            num_experts,
+        )
+    else:
+        logger.info("parallel layout: %s", layout)
+
+    pp_adapter = None
+    from preprocess.adapters import get_adapter, resolve_adapter_name  # noqa: WPS433
+
+    pp_adapter = get_adapter(resolve_adapter_name(recipe))
+    logger.info("preprocess adapter: %s", pp_adapter.name)
+
+    flex_names = recipe_mod.flex_transform_names(recipe)
+    want_quarot = "quarot" in transform_names and not bool(getattr(ns, "no_quarot", False))
+    session: Optional[LayerQuaRotSession] = None
+    if want_quarot:
+        session = LayerQuaRotSession(
+            pp_adapter=pp_adapter,
+            text_config=text_config,
+            recipe=recipe,
+            device=runtime.device,
+            rank=runtime.rank,
+            world_size=runtime.world_size,
+        )
+    logger.info(
+        "fused_RTN %s: layers=%s experts=%s quarot=%s flex=%s device=%s parallel=%s",
+        recipe_mod.FUSED_PHASE,
+        num_layers,
+        num_experts,
+        want_quarot,
+        flex_names,
+        runtime.device,
+        layout,
+    )
+
+    pack_out = (
+        Path(ns.save_dir) / f"rank_{runtime.rank}"
+        if runtime.world_size > 1
+        else Path(ns.save_dir)
+    )
+    writer = ShardWriter(pack_out, max_shard_bytes=int(ns.max_shard_size_mb) * 1024**2)
+    loader = layer_io.LayerLoader(
+        model_dir=model_dir,
+        weight_map=weight_map,
+        mq_adapter=ckpt_adapter,
+        dtype=getattr(torch, ns.dtype),
+    )
+
+    max_layers = int(ns.max_layers) if int(ns.max_layers or 0) > 0 else num_layers
+    max_layers = min(max_layers, num_layers)
+    layer_indices = list(range(max_layers))
+    if layout == "layer":
+        my_layers = sorted(owned_layers(layer_indices, runtime.world_size, runtime.rank))
+        logger.info("rank %s packs layers %s", runtime.rank, my_layers)
+    else:
+        my_layers = layer_indices
+
+    layer_shared_writes = layout == "layer" or runtime.rank == 0
+    size_cache: Dict[str, int] = {}
+    layer_budget_bytes = int(float(getattr(ns, "layer_budget_gb", 24.0)) * 1024**3)
+    phase_err: Optional[Exception] = None
+    local_quantized = 0
+    try:
+        if runtime.rank == 0:
+            local_quantized += write_globals(
+                ns=ns,
+                loader=loader,
+                adapter=pp_adapter,
+                recipe=recipe,
+                text_config=text_config,
+                session=session,
+                flex_names=flex_names,
+                plan=plan,
+                naming=naming,
+                bits_map=bits_buckets.get(None, {}),
+                writer=writer,
+                runtime=runtime,
+                global_keys=global_keys,
+                round_scale_bf16=round_scale_bf16,
+            )
+        for block_idx in my_layers:
+            q, _ = run_layer(
+                ns=ns,
+                runtime=runtime,
+                loader=loader,
+                adapter=pp_adapter,
+                naming=naming,
+                recipe=recipe,
+                text_config=text_config,
+                session=session,
+                flex_names=flex_names,
+                plan=plan,
+                bits_map=bits_buckets.get(block_idx, {}),
+                writer=writer,
+                block_idx=block_idx,
+                expert_range=expert_range,
+                round_scale_bf16=round_scale_bf16,
+                size_cache=size_cache,
+                layer_budget_bytes=layer_budget_bytes,
+                # block-parallel: every rank owns whole decoder blocks and must
+                # write them; expert-parallel keeps replicated shared modules
+                # on rank0 only.
+                write_shared=layer_shared_writes,
+            )
+            local_quantized += q
+        writer.flush()
+        logger.info(
+            "rank %s: packed %s local modules -> %s",
+            runtime.rank,
+            local_quantized,
+            pack_out,
+        )
+    except Exception as e:  # noqa: BLE001 - EP-synced below
+        logger.exception("rank %s: pack phase failed", runtime.rank)
+        phase_err = e
+    finally:
+        loader.clear()
+        del loader
+        if session is not None:
+            del session
+        gc.collect()
+        if runtime.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    sync_ep_outcome(phase_err, dist_utils)
+
+    # -- local weight map, gather bit map ----------------------------------
+    finalize.dump_rank_weight_map(writer)
+    local_bits = dict(writer.layer_bits)
+    gathered_bits = gather_objects(local_bits, dist_utils)
+    layer_bits: Dict[str, int] = {}
+    for part in gathered_bits:
+        for mod, bits in (part or {}).items():
+            prev = layer_bits.get(mod)
+            if prev is not None and prev != bits:
+                raise ValueError(f"layer_bits conflict for {mod}: {prev} vs {bits}")
+            layer_bits[mod] = int(bits)
+
+    del writer
+    gc.collect()
+
+    # -- rank0: merge + metadata + verify ----------------------------------
+    phase_err = None
+    try:
+        if runtime.rank == 0:
+            if max_layers == num_layers:
+                _assert_complete(plan, layer_bits)
+            else:
+                logger.warning(
+                    "--max-layers=%s < %s: this pack is a SMOKE artifact and is not "
+                    "loadable as a full model",
+                    max_layers,
+                    num_layers,
+                )
+            weight_map_out = finalize.merge_ranks(
+                ns.save_dir, world_size=runtime.world_size
+            )
+            finalize.write_index(ns.save_dir, weight_map_out)
+            qconfig = finalize.build_quantization_config(
+                plan,
+                activation_bits=int(ns.activation_bits),
+                adapter=ckpt_adapter,
+                present_modules=present_modules,
+                pack_format=pack_format,
+                weight_dtype=plan.weight_dtype,
+            )
+            if plan.weight_dtype == "fp8":
+                ckpt_adapter._ple_embedding_dtype = "fp8_e4m3"
+            # side files first: a verbatim copy must never clobber the pack's
+            # own config.json (which carries the quantization metadata).
+            finalize.copy_aux_artifacts(
+                model_dir=model_dir, save_dir=ns.save_dir, mq_adapter=ckpt_adapter
+            )
+            finalize.write_config(
+                model_dir=model_dir,
+                save_dir=ns.save_dir,
+                quantization_config=qconfig,
+                config_object=config,
+                section=str(
+                    getattr(ckpt_adapter, "quant_config_section", "quantization_config")
+                ),
+                normalize_config_fields=bool(
+                    getattr(ckpt_adapter, "normalize_config_fields", True)
+                ),
+                config_hook=getattr(ckpt_adapter, "adjust_config", None),
+            )
+            finalize.write_manifest(
+                save_dir=ns.save_dir,
+                plan=plan,
+                world_size=runtime.world_size,
+                extra={
+                    "quant_method": qconfig.get("quant_method"),
+                    "pack_format": pack_format,
+                    "weight_dtype": plan.weight_dtype,
+                    "format": qconfig.get("format"),
+                    "layers": max_layers,
+                    "parallel_layout": layout,
+                    "expert_split": expert_range is not None,
+                    "round_scale_bf16": round_scale_bf16,
+                },
+            )
+            if ns.verify:
+                verify_keys = all_logical
+                if max_layers < num_layers:
+                    # SMOKE artifact: only the processed blocks exist, so the
+                    # "every source key is covered" check is scoped to them.
+                    done = set(naming.prefixes[:max_layers])
+                    verify_keys = {
+                        k
+                        for k in all_logical
+                        if naming.layer_of(k) is None or k.startswith(tuple(done))
+                    }
+                verify_mod.verify_packed(
+                    ns.save_dir,
+                    source_keys=verify_keys,
+                    quantized_modules=set(layer_bits),
+                    require_quant_method=str(
+                        qconfig.get("quant_method") or "slimquant_w4a8"
+                    ),
+                    extra_prefixes=getattr(ckpt_adapter, "_extra_prefixes", None),
+                    quantized_weight_keys={
+                        m: plan.emit_weight_key(m) for m in plan.bits
+                    },
+                    expect_weight_dtype=plan.weight_dtype,
+                )
+            logger.info("fused_RTN packed OK -> %s", ns.save_dir)
+    except Exception as e:  # noqa: BLE001
+        logger.exception("rank %s: finalize phase failed", runtime.rank)
+        phase_err = e
+    sync_ep_outcome(phase_err, dist_utils)
+
+    if runtime.world_size > 1:
+        import torch.distributed as dist
+
+        dist.barrier()
+        dist.destroy_process_group()
+
+
+def _assert_complete(plan: targets.QuantPlan, layer_bits: Dict[str, int]) -> None:
+    """Every planned module must have been packed exactly once (EP-complete)."""
+    planned = set(plan.bits)
+    actual = set(layer_bits)
+    missing = sorted(planned - actual)
+    unexpected = sorted(actual - planned)
+    if missing or unexpected:
+        details = []
+        if missing:
+            details.append(f"missing={len(missing)} ({', '.join(missing[:5])})")
+        if unexpected:
+            details.append(f"unexpected={len(unexpected)} ({', '.join(unexpected[:5])})")
+        raise ValueError("incomplete fused RTN pack: " + "; ".join(details))
+    logger.info("assert_complete OK: %s modules match the plan", len(actual))

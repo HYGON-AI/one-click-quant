@@ -372,7 +372,7 @@ class FlexSmoothTransform(PreprocessTransform):
             a_max = merged.float().abs().amax(dim=0)
         scales = make_scales_from_alpha_beta(
             a_max.cpu(),
-            compute_weight_channel_max(merged, along="in"),
+            compute_weight_channel_max(merged, along="in").cpu(),
             alpha,
             beta,
         )
