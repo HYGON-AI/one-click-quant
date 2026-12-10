@@ -24,3 +24,14 @@ python3 examples/qwen/quantize_qwen3_8_flash_next_nvfp4_to_mxfp4.py \
   --output-dir /model/Qwen3.8-Flash-Next-MXFP4 \
   --mode w4a4
 ```
+
+### Qwen4-35B-A3B 混合精度 GPTQ W4A8
+
+
+```bash
+cd /one_click_quant
+bash examples/qwen/Qwen4-35B-A3B/run-qwen4-35b-a3b-moe-quant-w4a8-compressed-tensors.sh \
+  --model /path/to/Qwen4-35B-A3B \
+  --save-dir /path/to/intermediate-gptq \
+  --packed-dir /path/to/Qwen4-35B-A3B-w4a8-GPTQ-compressed-tensors
+```
