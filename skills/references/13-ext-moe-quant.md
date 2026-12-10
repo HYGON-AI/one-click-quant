@@ -109,4 +109,4 @@ python3 pack_quantized_model.py \
 - 仅路由专家：experts INT4 packed + 非 expert bf16 + 动态 A8
 - 混合：INT4 packed 与 INT8 并存（常 `group_int4`+`group_int8`）+ 动态 A8
 - `python3 ./skills/scripts/check_artifact.py <产物目录> --expect-quant-method compressed-tensors`
-- 精度对比见 `04` §3.2；**ΔNLL < 0.1** 才算精度正常
+- 精度对比见 `04` §3.2。HumanEval pass@1 相对 BF16 掉点 **≤ 1 个百分点**才算达标

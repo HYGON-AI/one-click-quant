@@ -385,6 +385,36 @@ def scheme_style_document(
     return doc
 
 
+def exact_config_groups(plan):
+    """Lossless targets for a compressed-tensors modifier with matching module names."""
+    if (plan.get("schema") != "one-click-quant.auto_quantize" or plan.get("schema_version") != 1
+            or not plan.get("coverage", {}).get("complete")):
+        raise ValueError("Expected a complete AutoQuantize v1 plan")
+    policy = plan["policy"]
+    if (policy["weight_granularity"] != "channel" or policy["activation_bits"] != 8
+            or policy["activation_granularity"] != "dynamic_per_token"):
+        raise ValueError("Expected channel weights and dynamic per-token A8")
+    bits = plan["module_bits"]
+    searched = {n for n, m in plan["modules"].items() if m["status"] == "searched"}
+    if not bits or set(bits) != searched or set(bits).intersection(plan["excluded_modules"]):
+        raise ValueError("Selected modules differ from the plan inventory")
+    groups = {}
+    for name, bit in sorted(bits.items()):
+        if type(bit) is not int or bit not in (4, 8) or not name or name.startswith("re:"):
+            raise ValueError(f"Invalid exact target {name!r} with bits={bit!r}")
+        key = f"w{bit}a8"
+        if key not in groups:
+            groups[key] = {
+                "targets": [],
+                "weights": {"num_bits": bit, "type": "int", "strategy": "channel",
+                            "symmetric": True, "dynamic": False},
+                "input_activations": {"num_bits": 8, "type": "int", "strategy": "token",
+                                      "symmetric": True, "dynamic": True},
+            }
+        groups[key]["targets"].append(name)
+    return groups
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -446,9 +476,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="optional existing scheme.json to merge the new key into (writes --out)",
     )
+    parser.add_argument("--exact-targets", action="store_true",
+                        help="Write per-module compressed-tensors config_groups instead of a role summary")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     plan = _load_json(args.plan)
+    if args.exact_targets:
+        if any((args.merge_into, args.strip_private, args.profile, args.atoms, args.scheme_name,
+                args.a8 is not None, args.group_size != 128)):
+            parser.error("role-summary options cannot be combined with --exact-targets")
+        groups = exact_config_groups(plan)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(groups, indent=2) + "\n")
+        print(f"[wrote] {args.out} ({len(plan['module_bits'])} exact targets)")
+        return 0
     if args.profile is not None:
         role_patterns = _profile_patterns(_load_json(args.profile))
     else:

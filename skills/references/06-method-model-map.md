@@ -6,17 +6,16 @@
 > - 首选方案排序 → `score_quant_methods.py` + [`score_rubric.yaml`](../scripts/score_rubric.yaml)（改分见 [`07`](07-match-score-rubric.md)）
 > - scheme/alg 默认映射 → `llmc_oneshot.py` `_SCHEME_RECIPE`；族模板 → `quant_templates.yaml`
 > - MoE-Quant 支持列表 → `registry.py`；examples → `ls examples/`（§6–7 仅为导航快照）
-> **匹配度 ≠ ΔNLL**；交付仍须 `check_artifact` + `04` §3.2。
+> 交付须完成 `check_artifact` 和 `04` §3.2 HumanEval 验收。
 
 ## 怎么用（客户给模型后的强制输出）
 
 1. 完成 `00` 取证标签。
-2. **必须**跑打分并按匹配度降序展示（模板见下）；不得只给单一默认方案。
-3. 已适配 → 历史菜单置顶；打分结果作为辅助对照。
-4. 客户确认编号 → `03`/`13` 写命令；确认前不得开跑。
+2. 先列本次可复用的历史配方。无适用历史时评分，并核对用户指定的格式、粒度、范围和算法。按匹配度排序符合要求的候选。
+3. 如需扩展，按 `00` D 选参考实现和扩展点。用户已指定或确认方案后，按 `00` E、`03` 或 `13` 执行。
 
 ```bash
-python3 ./skills/scripts/score_quant_methods.py --model <HF目录> [--target fp8|int8|w4|w4a8|auto] [--size-gb N]
+python3 ./skills/scripts/score_quant_methods.py --model <HF目录> --quant-root <执行工程> [--target fp8|int8|w4|w4a8|auto] [--size-gb N]
 ```
 
 ```markdown
@@ -31,7 +30,7 @@ python3 ./skills/scripts/score_quant_methods.py --model <HF目录> [--target fp8
 
 ## 1. llmc：算法（`--alg` / 默认推导）
 
-> 「适合 / 风险」列含**经验倾向**（非门禁）。首选方案仍以打分为准。
+> 「适合 / 风险」列含**经验倾向**（非门禁）。首选方案按 `00` D 判定。
 
 | 算法 | 实现 | 要校准？ | 默认挂在哪些 scheme | 语义要点 | 硬约束 / 已知风险 |
 |------|------|----------|---------------------|----------|-------------------|
@@ -135,10 +134,10 @@ python3 ./skills/scripts/score_quant_methods.py --model <HF目录> [--target fp8
 ## 7. 决策摘要
 
 ```text
-① score_quant_methods → 匹配度表（历史置顶）
-② >500GB Dense？ → 提醒管理人员；llmc 排除
-③ 客户确认 → 03/13
-④ check_artifact + 04；ΔNLL≥0.1 → 00 F（客户同意精度升级）
+① 明确目标规格 → 查实际执行工程的历史方案
+② 无适用历史 → 应用规模门禁 → 评分并筛选 → 缺入口时选扩展点
+③ 确认方案 → 00 E 实现或复用 → 03/13 全量
+④ check_artifact + 04 精度验收 → 达标交付或未达标复测
 ```
 
 ## 8. 与其它文档
@@ -150,5 +149,5 @@ python3 ./skills/scripts/score_quant_methods.py --model <HF目录> [--target fp8
 | `score_rubric.yaml` | 分值唯一来源 |
 | `00` | 总流程；D 选定首选方案；F 升级 |
 | `03`/`13` | 命令；MoE 术语唯一正文 |
-| `04` | ΔNLL |
+| `04` | HumanEval 验收 |
 | `SKILL` | 硬门禁 |

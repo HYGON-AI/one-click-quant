@@ -29,9 +29,6 @@ import sys
 import yaml
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-EXAMPLES_DIR = os.path.join(REPO_ROOT, "examples")
-YAML_PATH = os.path.join(REPO_ROOT, "templates", "quant_templates.yaml")
-MOE_RUN_DIR = os.path.join(REPO_ROOT, "utils", "MoE-Quant", "tests")
 DEFAULT_RUBRIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "score_rubric.yaml")
 
 # Loaded once per process via load_rubric(); scoring reads this.
@@ -54,6 +51,11 @@ def parse_args(argv=None):
         description="Score quantization methods for a HF model (06 match rubric)."
     )
     p.add_argument("--model", required=True, help="Local HF model directory")
+    p.add_argument(
+        "--quant-root",
+        default=REPO_ROOT,
+        help="one-click-quant checkout to scan for examples, templates and run scripts",
+    )
     p.add_argument(
         "--target",
         default="auto",
@@ -210,7 +212,7 @@ def _infer_vl(cfg, mt, arch_l):
     return False
 
 
-def _scan_examples(mt, arch_l, model_name):
+def _scan_examples(mt, arch_l, model_name, examples_dir):
     """Return list of (rel_path, strength) where strength is 'strong'|'weak'.
 
     strong: script stem shares meaningful tokens with model/arch.
@@ -218,7 +220,7 @@ def _scan_examples(mt, arch_l, model_name):
     """
     hits = []
     hay = " ".join([mt, model_name.lower()] + list(arch_l)).lower()
-    if not os.path.isdir(EXAMPLES_DIR):
+    if not os.path.isdir(examples_dir):
         return hits
     tokens = [t for t in re.split(r"[^a-z0-9]+", hay) if len(t) >= 4]
     # drop ultra-generic tokens that cause false family hits
@@ -237,7 +239,7 @@ def _scan_examples(mt, arch_l, model_name):
     for family, hints in _FAMILY_HINTS.items():
         if not any(h in hay for h in hints):
             continue
-        fam_dir = os.path.join(EXAMPLES_DIR, family)
+        fam_dir = os.path.join(examples_dir, family)
         if not os.path.isdir(fam_dir):
             continue
         for name in sorted(os.listdir(fam_dir)):
@@ -284,10 +286,10 @@ def _moe_adapter(mt, arch_l):
     return None
 
 
-def _yaml_schemes_for_arch(architectures):
-    if not os.path.isfile(YAML_PATH):
+def _yaml_schemes_for_arch(architectures, yaml_path):
+    if not os.path.isfile(yaml_path):
         return ["FP8_TO_BF16"]
-    with open(YAML_PATH, "r") as f:
+    with open(yaml_path, "r") as f:
         text = f.read()
     found = []
     for arch in architectures:
@@ -310,6 +312,9 @@ def build_profile(args):
     model = os.path.abspath(os.path.expanduser(args.model))
     if not os.path.isdir(model):
         raise IOError("model dir not found: %s" % model)
+    quant_root = os.path.abspath(os.path.expanduser(args.quant_root))
+    if not os.path.isdir(quant_root):
+        raise IOError("quant root not found: %s" % quant_root)
     cfg = _load_config(model)
     mt = str(cfg.get("model_type") or "").lower()
     architectures = [str(a) for a in (cfg.get("architectures") or [])]
@@ -321,14 +326,19 @@ def build_profile(args):
     weight = args.weight or _infer_weight(model, cfg)
     topology = _infer_topology(cfg, mt, arch_l)
     is_vl = _infer_vl(cfg, mt, arch_l)
-    examples_hits = _scan_examples(mt, arch_l, os.path.basename(model))
+    examples_hits = _scan_examples(
+        mt, arch_l, os.path.basename(model), os.path.join(quant_root, "examples")
+    )
     moe = _moe_adapter(mt, arch_l)
-    yaml_schemes = _yaml_schemes_for_arch(architectures)
+    yaml_schemes = _yaml_schemes_for_arch(
+        architectures, os.path.join(quant_root, "templates", "quant_templates.yaml")
+    )
     notes = []
     if size_gb is None:
         notes.append("size_gb unknown (pass --size-gb for accurate gate)")
     return {
         "model": model,
+        "quant_root": quant_root,
         "model_type": mt,
         "architectures": architectures,
         "arch_l": arch_l,
@@ -645,6 +655,9 @@ def score_candidates(p):
         make_llmc("llmc:W4A8(llmc配方名)", "W4A8", None, "w4a8", _B("W4A8"))
     )
     cands.append(
+        make_llmc("llmc:W4A8+gptq", "W4A8", "gptq", "w4a8", _B("W4A8"))
+    )
+    cands.append(
         make_llmc(
             "llmc:FP8_TO_BF16", "FP8_TO_BF16", None, "unpack", _B("FP8_TO_BF16")
         )
@@ -753,6 +766,7 @@ def score_candidates(p):
         )
 
     if p["moe_adapter"]:
+        moe_run_dir = os.path.join(p["quant_root"], "utils", "MoE-Quant", "tests")
         for mid, kind, label, hint in [
             (
                 "MoE-Quant:仅路由专家_W4A8",
@@ -785,11 +799,11 @@ def score_candidates(p):
                 "两阶段 quant+pack；工作目录须在 MoE-Quant",
                 "adapter validate_* 可能锁定 bits/ignore",
             ]
-            if os.path.isdir(MOE_RUN_DIR):
+            if os.path.isdir(moe_run_dir):
                 try:
                     if any(
                         n.startswith("run_") and "w4a8" in n and n.endswith(".sh")
-                        for n in os.listdir(MOE_RUN_DIR)
+                        for n in os.listdir(moe_run_dir)
                     ):
                         pros.append("存在 tests/run_*w4a8*.sh 可参考")
                         v = _F("moe_quant", "run_script")
@@ -848,6 +862,7 @@ def render_markdown(p, cands, min_score, top):
     lines.append("# 量化方法匹配度报告")
     lines.append("")
     lines.append("- **model**: `%s`" % p["model"])
+    lines.append("- **quant_root**: `%s`" % p["quant_root"])
     lines.append(
         "- **tags**: model_type=`%s` arch=`%s` topology=`%s` vl=`%s` "
         "weight=`%s` size_gb=`%s` target=`%s` history=`%s`"
@@ -877,7 +892,7 @@ def render_markdown(p, cands, min_score, top):
     lines.append("")
     lines.append(
         "> 匹配度 = 工程可行性分数（0–100），**不是**精度预测。"
-        "交付仍须 `04` §3.2（ΔNLL < 0.1）。客户确认前不得开跑。"
+        "交付须通过 `04` §3.2 的 HumanEval 验收（pass@1 掉点 ≤ 1 个百分点）。客户确认前不得开跑。"
     )
     lines.append("")
     lines.append(
@@ -947,6 +962,7 @@ def main(argv=None):
         payload = {
             "profile": {
                 "model": profile["model"],
+                "quant_root": profile["quant_root"],
                 "model_type": profile["model_type"],
                 "architectures": profile["architectures"],
                 "topology": profile["topology"],
