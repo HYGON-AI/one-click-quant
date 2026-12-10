@@ -13,22 +13,74 @@
 # Pack metadata: quant_method=compressed-tensors, format=int-quantized
 # (not slimquant_w8a8). Fused expert keys stay bare (source layout).
 #
-# Parallelism: --ep-layout layer. Stream oversized PLE via LAYER_BUDGET_GB.
+# Parallelism: --ep-layout layer. Stream oversized PLE via --layer-budget-gb.
+#
+# Example:
+#   bash run-qwen4-35b-a3b-fused-rtn-w8a8-compressed-tensors.sh \
+#     --model /path/to/Qwen4-35B-A3B \
+#     --save-dir /path/to/Qwen4-35B-A3B-w8a8-compressed-tensors
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 export PYTHONPATH="${ROOT}:${PYTHONPATH:-}"
 
-MODEL="${MODEL:-/public/opendas/DL_DATA/llm-models/Qwen/Qwen4-35B-A3B}"
-SAVE_DIR="${SAVE_DIR:-/parastor/share/wufan/model/Qwen4-35B-A3B-w8a8-compressed-tensors}"
-NPROC="${NPROC:-4}"
-RECIPE="${RECIPE:-${ROOT}/preprocess/recipes/qwen4_35b_a3b_rtn.yaml}"
-LOG_DIR="${LOG_DIR:-${ROOT}/bash_scripts/logs}"
-MAX_SHARD_MB="${MAX_SHARD_MB:-8192}"
-EP_LAYOUT="${EP_LAYOUT:-layer}"
-LAYER_BUDGET_GB="${LAYER_BUDGET_GB:-24}"
-PACK_FORMAT="${PACK_FORMAT:-compressed-tensors}"
+MODEL=""
+SAVE_DIR=""
+NPROC=4
+RECIPE="${ROOT}/preprocess/recipes/qwen4_35b_a3b_rtn.yaml"
+MAX_SHARD_MB=8192
+EP_LAYOUT=layer
+LAYER_BUDGET_GB=24
+PACK_FORMAT=compressed-tensors
+IGNORE=""
+EXTRA=()
 
-IGNORE="${IGNORE:-}"
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") --model MODEL_PATH --save-dir SAVE_DIR [options]
+
+Required:
+  --model PATH              HF checkpoint of Qwen4-35B-A3B
+  --save-dir PATH           Output directory for the quantized model
+
+Optional:
+  --nproc N                 GPUs per node (default: ${NPROC})
+  --recipe PATH             Preprocess recipe
+                            (default: <repo>/preprocess/recipes/qwen4_35b_a3b_rtn.yaml)
+  --ep-layout LAYOUT        Expert-parallel layout (default: ${EP_LAYOUT})
+  --layer-budget-gb N       Per-layer streaming budget GiB (default: ${LAYER_BUDGET_GB})
+  --max-shard-size-mb N     Max safetensors shard size MB (default: ${MAX_SHARD_MB})
+  --pack-format FORMAT      Pack format (default: ${PACK_FORMAT})
+  --ignore RULES            Extra ignore rules (comma-separated)
+  -h, --help
+
+Multi-node (env): NNODES, NODE_RANK, MASTER_ADDR, MASTER_PORT
+Device selection (env): HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES
+
+Extra args after -- are forwarded to preprocess.fused_RTN.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --model) MODEL="${2:?--model requires a path}"; shift 2 ;;
+    --save-dir) SAVE_DIR="${2:?--save-dir requires a path}"; shift 2 ;;
+    --nproc) NPROC="${2:?}"; shift 2 ;;
+    --recipe) RECIPE="${2:?}"; shift 2 ;;
+    --ep-layout) EP_LAYOUT="${2:?}"; shift 2 ;;
+    --layer-budget-gb) LAYER_BUDGET_GB="${2:?}"; shift 2 ;;
+    --max-shard-size-mb) MAX_SHARD_MB="${2:?}"; shift 2 ;;
+    --pack-format) PACK_FORMAT="${2:?}"; shift 2 ;;
+    --ignore) IGNORE="${2:?}"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; EXTRA+=("$@"); break ;;
+    *) EXTRA+=("$1"); shift ;;
+  esac
+done
+
+if [[ -z "${MODEL}" || -z "${SAVE_DIR}" ]]; then
+  usage >&2
+  exit 1
+fi
 
 FORCE_INT8="$(cat <<'EOF' | tr '\n' ',' | sed 's/,$//'
 re:.*self_attn\.(?:q_proj|k_proj|v_proj)$
@@ -37,9 +89,6 @@ re:.*linear_attn\.(?:in_proj_qkv|in_proj_z)$
 re:.*ngram_embedding\.shard_\d+$
 EOF
 )"
-
-mkdir -p "${LOG_DIR}"
-LOG_FILE="${LOG_FILE:-${LOG_DIR}/run-qwen4-35b-a3b-fused-rtn-w8a8-compressed-tensors-$(date +%Y%m%d-%H%M%S).log}"
 
 LAUNCH=(torchrun --nproc-per-node="${NPROC}")
 if [ -n "${NNODES:-}" ]; then
@@ -71,9 +120,9 @@ if [ -n "${IGNORE}" ]; then
   ARGS+=(--ignore "${IGNORE}")
 fi
 
-echo "=== fused preprocess+RTN+compressed-tensors W8A8 (Qwen4-35B-A3B) ===" | tee "${LOG_FILE}"
-echo "model=${MODEL}" | tee -a "${LOG_FILE}"
-echo "save=${SAVE_DIR} nproc=${NPROC} layout=${EP_LAYOUT} pack=${PACK_FORMAT} budget=${LAYER_BUDGET_GB}GiB recipe=${RECIPE}" | tee -a "${LOG_FILE}"
-echo "gpus=${HIP_VISIBLE_DEVICES:-all} log=${LOG_FILE}" | tee -a "${LOG_FILE}"
+echo "=== fused preprocess+RTN+compressed-tensors W8A8 (Qwen4-35B-A3B) ==="
+echo "model=${MODEL}"
+echo "save=${SAVE_DIR} nproc=${NPROC} layout=${EP_LAYOUT} pack=${PACK_FORMAT} budget=${LAYER_BUDGET_GB}GiB recipe=${RECIPE}"
+echo "gpus=${HIP_VISIBLE_DEVICES:-${CUDA_VISIBLE_DEVICES:-all}}"
 
-PYTHONUNBUFFERED=1 "${LAUNCH[@]}" -m preprocess.fused_RTN "${ARGS[@]}" "${@}" 2>&1 | tee -a "${LOG_FILE}"
+PYTHONUNBUFFERED=1 "${LAUNCH[@]}" -m preprocess.fused_RTN "${ARGS[@]}" "${EXTRA[@]}"

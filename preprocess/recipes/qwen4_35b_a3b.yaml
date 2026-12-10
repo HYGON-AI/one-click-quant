@@ -1,6 +1,7 @@
-# Qwen3.8-Flash-Next (qwen4_exp) preprocess recipe
+# Qwen4-35B-A3B (qwen4_moe) preprocess recipe
 #
 # Adapter: preprocess/adapters/qwen3_8_flash_next.py
+# (reused: qwen4_moe shares fused-expert / PLE / MTP layout with qwen4_exp)
 # Checkpoint is already BF16 — no MXFP4 unpack.
 #
 # QuaRot rotation is OFF: residual is hyper-connection 4×H with unfused Gemma

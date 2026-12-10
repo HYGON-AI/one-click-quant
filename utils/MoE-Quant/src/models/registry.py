@@ -11,6 +11,7 @@ from .glm_moe_dsa_adapter import GlmMoeDsaAdapter
 from .kimi_k3_adapter import KimiK3Adapter
 from .mimo_v2_adapter import MiMoV2Adapter
 from .qwen3_5_moe_adapter import Qwen35MoeAdapter
+from .qwen4_moe_adapter import Qwen4MoeAdapter
 from .step5_adapter import Step5Adapter
 
 
@@ -21,6 +22,7 @@ _ADAPTER_CLASSES: List[Type[ModelAdapter]] = [
     KimiK3Adapter,
     Glm5NextAdapter,
     GlmMoeDsaAdapter,
+    Qwen4MoeAdapter,
     Qwen35MoeAdapter,
     DeepSeekV3Adapter,
 ]
@@ -37,8 +39,8 @@ def get_model_adapter(config: Any) -> ModelAdapter:
         f"model_type={getattr(config, 'model_type', None)!r}, "
         f"architectures={getattr(config, 'architectures', None)!r}. "
         "MoE-Quant currently supports DeepSeek-V3-style models, "
-        "Qwen3.5/Qwen3.8 MoE text models, GLM-5.3 (glm_moe_dsa), "
-        "GLM-5.3-Flash (glm5_next), Kimi-K3, and MiMo-V2 (mimo_v2)."
+        "Qwen3.5/Qwen3.8 MoE text models, Qwen4-MoE (qwen4_moe), "
+        "GLM-5.3 (glm_moe_dsa), GLM-5.3-Flash (glm5_next), Kimi-K3, and MiMo-V2 (mimo_v2)."
     )
 
 
@@ -50,5 +52,6 @@ __all__ = [
     "KimiK3Adapter",
     "MiMoV2Adapter",
     "Qwen35MoeAdapter",
+    "Qwen4MoeAdapter",
     "get_model_adapter",
 ]

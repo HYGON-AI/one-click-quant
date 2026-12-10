@@ -14,3 +14,14 @@ python3 templates/qwen3_5_bf16_to_channel.py \
   --output-path /quant_models/Qwen3.5-397B-A17B-Channel-INT8-w8a8 \
   --quant-type int8
 ```
+
+### Qwen4-35B-A3B 混合精度 GPTQ W4A8
+
+在仓库根目录运行：
+
+```bash
+bash examples/qwen/Qwen4-35B-A3B/run-qwen4-35b-a3b-moe-quant-w4a8-compressed-tensors.sh \
+  --model /path/to/Qwen4-35B-A3B \
+  --save-dir /path/to/intermediate-gptq \
+  --packed-dir /path/to/Qwen4-35B-A3B-w4a8-GPTQ-compressed-tensors
+```
