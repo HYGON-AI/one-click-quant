@@ -68,7 +68,28 @@ def parse_args():
         "--quantize_only_experts",
         default=False,
         action="store_true",
-        help="Whether to quantize only routed (non-shared) experts.",
+        help="Legacy scope switch: quantize only routed (non-shared) experts.",
+    )
+    parser.add_argument(
+        "--ignore",
+        type=lambda s: [x.strip() for x in s.split(",") if x.strip()],
+        default=None,
+        metavar="PATTERN[,PATTERN...]",
+        help=(
+            "Comma-separated module names or 're:<regex>' patterns excluded from "
+            "quantization, appended to the adapter's structural defaults."
+        ),
+    )
+    parser.add_argument(
+        "--force_int8",
+        type=lambda s: [x.strip() for x in s.split(",") if x.strip()],
+        default=None,
+        metavar="PATTERN[,PATTERN...]",
+        help=(
+            "Comma-separated module names or 're:<regex>' patterns (same syntax as "
+            "--ignore) GPTQ-quantized to INT8 regardless of --bits; every other "
+            "non-ignored Linear uses --bits. --ignore still wins over --force_int8."
+        ),
     )
     # Save params
     parser.add_argument("--save_dir", type=str, default=None, help="where to save quantized model.")
@@ -243,8 +264,11 @@ def initialize_embeddings(args, runtime, model_context, calibration, checkpoint)
     ]
 
 
-def collect(block, prefix, model, args, adapter, inputs, position_ids, block_states, device, rank):
-    layers = model_utils.select_layers(model, prefix, ".*", model_utils.LINEAR_LAYERS)
+def collect(block, block_idx, model, args, adapter, ignore_rules, inputs, position_ids, block_states, device, rank):
+    # Candidates come from the live module tree; normalise their names at once so
+    # the ignore matcher, the output directories and the packer all agree.
+    module_prefix = adapter.get_module_prefix(block_idx)
+    layers = model_utils.select_layers(model, module_prefix, ".*", model_utils.LINEAR_LAYERS)
     handles = {}
     hooks = {}
 
@@ -254,8 +278,9 @@ def collect(block, prefix, model, args, adapter, inputs, position_ids, block_sta
 
         return _hook
 
-    for layer_name, layer in layers.items():
-        if args.quantize_only_experts and not adapter.is_routed_expert(layer_name):
+    for module_name, layer in layers.items():
+        layer_name = adapter.to_checkpoint_name(module_name, block_idx)
+        if adapter.match_ignore(layer_name, ignore_rules):
             continue
         tied_gptq_handle = None
         if args.tie_gptq_handles:
@@ -270,6 +295,8 @@ def collect(block, prefix, model, args, adapter, inputs, position_ids, block_sta
         handles[layer_name] = gptq.GPTQ(
             layer, args.group_size, args.sym, args.rel_damp, args.block_size,
             args.quantization_order, args.quantization_scale,
+            # Hessian all-reduce follows the structural predicate, never the
+            # ignore rules: only routed experts are rank-local under EP.
             is_distributed=not adapter.is_routed_expert(layer_name),
             tied_gptq_handle=tied_gptq_handle,
         )
@@ -315,12 +342,25 @@ def release(block, prefix, checkpoint, runtime):
     gc.collect()
 
 
-def save_quantization_metadata(args):
-    if args.save_dir:
-        torch.save(
-            {"bits": args.bits, "group_size": args.group_size, "quantize_only_experts": args.quantize_only_experts},
-            os.path.join(args.save_dir, "metadata.pt"),
-        )
+def save_quantization_metadata(args, ignore_rules, adapter=None):
+    if args.save_dir and dist_utils.is_main():
+        metadata = {
+            "bits": args.bits,
+            "group_size": args.group_size,
+            "sym": args.sym,
+            "complete": True,
+            # Fully resolved; the packer replays this into quantization_config.ignore.
+            "ignore": list(ignore_rules),
+            # Layers matching these patterns were GPTQ-quantized to INT8.
+            "force_int8": list(args.force_int8 or []),
+            "quantize_only_experts": args.quantize_only_experts,
+        }
+        if adapter is not None:
+            metadata.update(adapter.quantization_metadata())
+        os.makedirs(args.save_dir, exist_ok=True)
+        temporary_path = os.path.join(args.save_dir, "metadata.pt.tmp")
+        torch.save(metadata, temporary_path)
+        os.replace(temporary_path, os.path.join(args.save_dir, "metadata.pt"))
 
 
 def cleanup_runtime():
@@ -445,9 +485,9 @@ def load_moe_block(
         del rank_state_dict
 
 
-def quantize_shared_handle(handle_name, handle, args):
-    dist_utils.print_on_main(f"Quantizing layer {handle_name}")
-    qweight, scale, zero, dequantized_weight = quantize(handle=handle, bits=args.bits)
+def quantize_shared_handle(handle_name, handle, args, bits):
+    dist_utils.print_on_main(f"Quantizing layer {handle_name} (bits={bits})")
+    qweight, scale, zero, dequantized_weight = quantize(handle=handle, bits=bits)
 
     if args.log_error:
         if handle.has_hessian_issues():
@@ -465,7 +505,7 @@ def quantize_shared_handle(handle_name, handle, args):
     if args.save_dir and dist_utils.is_main():
         os.makedirs(os.path.join(args.save_dir, handle_name), exist_ok=True)
         torch.save(
-            {"qweight": qweight, "scale": scale, "zero": zero},
+            {"qweight": qweight, "scale": scale, "zero": zero, "bits": bits},
             os.path.join(args.save_dir, handle_name, "quantized_weight.pt"),
         )
     handle.layer.weight.data = dequantized_weight
@@ -477,9 +517,9 @@ def quantize_shared_handle(handle_name, handle, args):
     )
 
 
-def quantize_expert_handle(handle_name, handle, args):
-    message = f"Quantizing layer {handle_name}\n"
-    qweight, scale, zero, dequantized_weight = quantize(handle, args.bits)
+def quantize_expert_handle(handle_name, handle, args, bits):
+    message = f"Quantizing layer {handle_name} (bits={bits})\n"
+    qweight, scale, zero, dequantized_weight = quantize(handle, bits)
     message += f"Tokens collected: {handle.tokens_collected}.\n"
 
     if args.log_error:
@@ -496,7 +536,7 @@ def quantize_expert_handle(handle_name, handle, args):
     if args.save_dir:
         os.makedirs(os.path.join(args.save_dir, handle_name), exist_ok=True)
         torch.save(
-            {"qweight": qweight, "scale": scale, "zero": zero},
+            {"qweight": qweight, "scale": scale, "zero": zero, "bits": bits},
             os.path.join(args.save_dir, handle_name, "quantized_weight.pt"),
         )
     handle.layer.weight.data = dequantized_weight
@@ -520,6 +560,17 @@ def process(args, runtime=None, model_context=None, calibration=None, checkpoint
     dtype = runtime.dtype
     adapter = model_context.adapter
     model = model_context.model
+    ignore_rules = adapter.resolve_ignore(
+        args.ignore, args.quantize_only_experts, force_int8=args.force_int8
+    )
+    dist_utils.print_on_main(
+        f"[INFO] quantization scope: {len(ignore_rules)} ignore rule(s), "
+        "every other Linear becomes a GPTQ target"
+    )
+    for rule in ignore_rules:
+        dist_utils.print_on_main(f"        ignore: {rule}")
+    for rule in args.force_int8 or []:
+        dist_utils.print_on_main(f"        force_int8: {rule}")
     inputs = calibration.inputs
     position_ids = calibration.position_ids
     resume_block_idx = get_resume_block_idx(args.save_dir, adapter) if args.resume else 0
@@ -561,7 +612,8 @@ def process(args, runtime=None, model_context=None, calibration=None, checkpoint
         if block_idx >= resume_block_idx:
             # Collect GPTQ Hessian statistics for the current block.
             handles, hooks = collect(
-                block, prefix, model, args, adapter, inputs, position_ids, block_states, device, rank
+                block, block_idx, model, args, adapter, ignore_rules,
+                inputs, position_ids, block_states, device, rank
             )
             shared_handles = {k: v for k, v in handles.items() if not adapter.is_routed_expert(k)}
             expert_handles = {k: v for k, v in handles.items() if k not in shared_handles}
@@ -572,7 +624,8 @@ def process(args, runtime=None, model_context=None, calibration=None, checkpoint
             num_issue_non_invertible = 0
             for handle_name, handle in shared_handles.items():
                 issue_zero_samples, issue_nan_hessian, issue_non_invertible = quantize_shared_handle(
-                    handle_name, handle, args
+                    handle_name, handle, args,
+                    adapter.resolve_layer_bits(handle_name, args.bits, args.force_int8),
                 )
                 num_issue_zero_samples += issue_zero_samples
                 num_issue_nan_hessian += issue_nan_hessian
@@ -599,7 +652,8 @@ def process(args, runtime=None, model_context=None, calibration=None, checkpoint
 
                 for handle_name, handle in expert_handles.items():
                     message, issue_zero_samples, issue_nan_hessian, issue_non_invertible = quantize_expert_handle(
-                        handle_name, handle, args
+                        handle_name, handle, args,
+                        adapter.resolve_layer_bits(handle_name, args.bits, args.force_int8),
                     )
                     rank_expert_message += message
                     num_issue_zero_samples += issue_zero_samples
@@ -637,7 +691,9 @@ def process(args, runtime=None, model_context=None, calibration=None, checkpoint
 
         release(block, prefix, checkpoint, runtime)
 
-    save_quantization_metadata(args)
+    adapter.quantize_output_head(model, args, runtime, inputs, checkpoint.weight_dir, quantize_shared_handle)
+    dist_utils.barrier(device_ids=[rank])
+    save_quantization_metadata(args, ignore_rules, adapter)
     cleanup_runtime()
 
 

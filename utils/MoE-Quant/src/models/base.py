@@ -21,6 +21,12 @@ class ModelAdapter:
     """
 
     name = "default"
+    load_only_required_tensors = False
+    # Whether save_extra_weights() accepts ``mtp_int8_ignore``/``mtp_pack_int8``
+    # (RTN INT8 for an MTP layer that bypasses GPTQ).
+    supports_mtp_int8 = False
+    # Whether save_extra_weights() also accepts ``mtp_pack_int4`` for routed experts.
+    supports_mtp_int4 = False
     _routed_expert_pattern = re.compile(
         r"(?:^|\.)mlp\.experts\.\d+\.(?:down|gate|up)_proj(?:\.|$)"
     )
@@ -89,6 +95,19 @@ class ModelAdapter:
         """Validate model-specific packed-checkpoint options."""
         del args
 
+    def quantization_metadata(self) -> Dict[str, Any]:
+        """Additional source provenance recorded with completed GPTQ results."""
+        return {}
+
+    def validate_quantization_metadata(self, metadata: Dict[str, Any]) -> None:
+        """Check adapter-specific provenance before consuming GPTQ results."""
+        del metadata
+
+    def pack_checkpoint(self, args: Any, metadata: Dict[str, Any]) -> bool:
+        """Return True after handling a model-specific streaming export."""
+        del args, metadata
+        return False
+
     def build_empty_model(
         self,
         config: Any,
@@ -126,7 +145,22 @@ class ModelAdapter:
         return model.model.layers
 
     def get_layer_prefix(self, block_idx: int) -> str:
+        """Checkpoint key prefix of one decoder block, e.g. ``model.layers.0.``."""
         return "model.layers.{}.".format(block_idx)
+
+    def get_module_prefix(self, block_idx: int) -> str:
+        """In-memory ``named_modules()`` prefix used to locate candidates.
+
+        Override when the live module tree differs from the checkpoint naming.
+        """
+        return self.get_layer_prefix(block_idx)
+
+    def to_checkpoint_name(self, module_name: str, block_idx: int) -> str:
+        """Normalise an in-memory module name back into checkpoint space."""
+        module_prefix = self.get_module_prefix(block_idx)
+        if module_name.startswith(module_prefix):
+            return f"{self.get_layer_prefix(block_idx)}{module_name[len(module_prefix):]}"
+        return module_name
 
     def logical_block_keys(
         self,
@@ -138,6 +172,10 @@ class ModelAdapter:
 
     def get_final_tensor_keys(self) -> List[str]:
         return ["lm_head.weight", "model.norm.weight"]
+
+    def quantize_output_head(self, model, args, runtime, inputs, weight_dir, quantize_shared_handle) -> None:
+        """Optionally quantize the output head using the final decoder activations."""
+        return None
 
     def is_routed_expert(self, layer_name: str) -> bool:
         """Identify a routed expert Linear by its module name."""
@@ -173,19 +211,80 @@ class ModelAdapter:
             result = result[0]
         return result, block_state
 
-    def get_quantization_ignore(self, quantize_only_experts: bool):
-        """Return ``(rule_name, compressed-tensors ignore list)``."""
-        ignored_modules = ["lm_head"]
+    def default_ignore_rules(self) -> List[str]:
+        """Structural ignore rules, independent of the quantization scope.
+
+        ``"re:<pattern>"`` is anchored with :func:`re.match`; a bare string must
+        equal the module name exactly.
+        """
+        return ["lm_head"]
+
+    def legacy_ignore_rules(self) -> List[str]:
+        """Rules reproducing the historical ``--quantize_only_experts`` scope."""
+        return [
+            r"re:.*self_attn.*",
+            r"re:.*shared_experts.*",
+            r"re:.*mlp\.(gate|up|gate_up|down)_proj.*",
+        ]
+
+    def resolve_ignore(
+        self,
+        ignore: Optional[Iterable[str]] = None,
+        quantize_only_experts: bool = False,
+        force_int8: Optional[Iterable[str]] = None,
+    ) -> List[str]:
+        """Combine structural defaults, the legacy flag and user patterns.
+
+        ``force_int8`` lets adapters release recipe defaults that the user
+        explicitly asks to quantize; the base adapter has none.
+        """
+        del force_int8
+        rules: List[str] = list(self.default_ignore_rules())
         if quantize_only_experts:
-            ignored_modules += [
-                r"re:.*self_attn.*",
-                r"re:.*shared_experts.*",
-                r"re:.*mlp\.(gate|up|gate_up|down)_proj.*",
-            ]
-            rule_name = "default_experts_only"
-        else:
-            rule_name = "default"
-        return rule_name, ignored_modules
+            for rule in self.legacy_ignore_rules():
+                if rule not in rules:
+                    rules.append(rule)
+        for item in ignore or []:
+            item = item.strip()
+            if item and item not in rules:
+                rules.append(item)
+        return rules
+
+    @staticmethod
+    def match_ignore(module_name: str, rules: Iterable[str]) -> bool:
+        """Mirror ``compressed_tensors.utils.match.match_name``."""
+        for rule in rules:
+            if rule.startswith("re:"):
+                if re.match(rule[len("re:"):], module_name) is not None:
+                    return True
+            elif rule == module_name:
+                return True
+        return False
+
+    @classmethod
+    def resolve_layer_bits(
+        cls,
+        layer_name: str,
+        default_bits: int,
+        force_int8: Optional[Iterable[str]] = None,
+    ) -> int:
+        """Per-layer weight bit width: 8 for ``--force_int8`` matches, else the default."""
+        if force_int8 and cls.match_ignore(layer_name, force_int8):
+            return 8
+        return default_bits
+
+    def mtp_int8_ignore(self, rules: Iterable[str]) -> List[str]:
+        """Ignore list to use once the MTP layer is RTN-quantized."""
+        return list(rules)
+
+    def mtp_int4_targets(self) -> List[str]:
+        """Checkpoint and runtime targets for routed MTP experts stored as INT4."""
+        return []
+
+    def get_quantization_ignore(self, quantize_only_experts: bool):
+        """Legacy ``(rule_name, ignore list)`` entry point; delegates to resolve_ignore."""
+        rule_name = "default_experts_only" if quantize_only_experts else "default"
+        return rule_name, self.resolve_ignore(quantize_only_experts=quantize_only_experts)
 
     def set_quantization_config(self, config: Any, quantization_config: Dict[str, Any]) -> None:
         """Install output quantization metadata on the model config."""
@@ -200,14 +299,29 @@ class ModelAdapter:
         del weight_map
         return 0
 
+    # Side-files the packer does not generate (multimodal processor configs etc.).
+    _AUX_ARTIFACT_NAMES = (
+        "preprocessor_config.json",
+        "processor_config.json",
+        "video_preprocessor_config.json",
+        "image_processor_config.json",
+        "chat_template.jinja",
+        "merges.txt",
+        "vocab.json",
+        "special_tokens_map.json",
+        "added_tokens.json",
+    )
+
     def copy_artifacts(self, source_dir: str, output_dir: str) -> None:
-        """Copy model remote-code files needed to load the packed checkpoint."""
-        modeling_files = sorted(
-            name for name in os.listdir(source_dir)
-            if name.startswith("modeling_") and name.endswith(".py")
-        )
-        if modeling_files:
-            shutil.copy(os.path.join(source_dir, modeling_files[0]), output_dir)
+        """Copy remote-code ``*.py`` and :attr:`_AUX_ARTIFACT_NAMES` side-files."""
+        for name in sorted(os.listdir(source_dir)):
+            if name.endswith(".py") and os.path.isfile(os.path.join(source_dir, name)):
+                shutil.copy(os.path.join(source_dir, name), output_dir)
+
+        for name in self._AUX_ARTIFACT_NAMES:
+            source_path = os.path.join(source_dir, name)
+            if os.path.isfile(source_path):
+                shutil.copy(source_path, output_dir)
 
     def save_extra_weights(
         self,

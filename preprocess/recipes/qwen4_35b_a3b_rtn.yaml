@@ -1,0 +1,13 @@
+# Qwen4-35B-A3B recipe for fused preprocess -> RTN -> slimquant.
+#
+# Same scheme as qwen3_8_flash_next_rtn.yaml / Qwen3.8-Flash-Next-Mixed-w4a8:
+# empty transforms (pure channel-wise RTN), Flash-Next-compatible layout
+# (model_type qwen4_moe shares fused experts / PLE / MTP keys with qwen4_exp).
+adapter: qwen3_8_flash_next
+
+unpack_mxfp4: false
+
+transforms: []
+
+fused:
+  flex_on_globals: false
