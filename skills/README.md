@@ -45,7 +45,7 @@
 | 脚本 | 用途 |
 |------|------|
 | [scripts/quant_agent.py](scripts/quant_agent.py) | 校验或启动任务服务，运行单项配方迭代与同口径 KL 选优 |
-| [scripts/shortlist_hotspots.py](scripts/shortlist_hotspots.py) | 合并体积、GEMM 热点榜，按目标收益和预算选主模型实验 |
+| [scripts/shortlist_hotspots.py](scripts/shortlist_hotspots.py) | 合并体积、GEMM 热点榜，按目标收益和预算选主模型实验；输出体积/耗时占比与影子价格表 |
 | [scripts/weight_inventory.py](scripts/weight_inventory.py) | 读取 checkpoint 实际张量字节，按角色给出体积占比 |
 | [scripts/profile_kernel_trace.py](scripts/profile_kernel_trace.py) | 采集或导入单 rank PyTorch Chrome Trace，供 GEMM 位宽求解使用 |
 | [scripts/check_recipe.py](scripts/check_recipe.py) | 校验 preprocess recipe |

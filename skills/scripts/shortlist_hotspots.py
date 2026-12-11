@@ -4,7 +4,69 @@
 import argparse
 import json
 import math
+from math import fsum
 from pathlib import Path
+
+
+def shadow_prices(groups):
+    """Normalise each group to volume share, time share and the W4->W8 shadow price.
+
+    omega uses every group as denominator, protected and non-GEMM included, so a share
+    always reads against the whole model. tau only sums the groups that carry attributed
+    device time; unattributed groups stay out of the denominator instead of counting zero.
+    """
+    if not isinstance(groups, dict) or not groups:
+        raise ValueError("Expected a mapping of disjoint physical groups")
+    payload_total = sum(row["payload_bytes"] for row in groups.values())
+    time_total = fsum(row["weighted_gemm_us"] for row in groups.values()
+                      if row.get("weighted_gemm_us") is not None)
+    if payload_total <= 0:
+        raise ValueError("Expected a positive total payload")
+    rows = []
+    for name, row in sorted(groups.items()):
+        omega = row["payload_bytes"] / payload_total
+        measured_us = row.get("weighted_gemm_us")
+        entry = {"group": name, "eligible": row["eligible"], "omega": omega,
+                 "tau": (measured_us / time_total) if measured_us is not None and time_total > 0 else None}
+        scores = row.get("proxy_scores")
+        if scores is None:
+            entry["lambda"] = None
+            entry["lambda_status"] = "no_proxy_scores"
+        else:
+            if set(scores) != {"4", "8"}:
+                raise ValueError(f"{name}: expected proxy scores keyed by '4' and '8'")
+            if any(type(v) not in (int, float) or not math.isfinite(v) for v in scores.values()):
+                raise ValueError(f"{name}: invalid proxy score")
+            load = row.get("payload_bytes_by_bits")
+            if load is None:
+                bits_current = row.get("bits_current")
+                if type(bits_current) is not int or bits_current <= 0:
+                    raise ValueError(f"{name}: proxy scores need bits_current or payload_bytes_by_bits")
+                ratio = {bits: bits / bits_current for bits in (4, 8)}
+                entry["payload_model"] = "proportional"
+            else:
+                if set(load) != {"4", "8"} or "payload_bytes_current" not in row:
+                    raise ValueError(f"{name}: payload_bytes_by_bits needs '4', '8' and payload_bytes_current")
+                current = row["payload_bytes_current"]
+                if type(current) is not int or current <= 0:
+                    raise ValueError(f"{name}: expected positive payload_bytes_current")
+                ratio = {bits: load[str(bits)] / current for bits in (4, 8)}
+                entry["payload_model"] = "measured"
+            delta_m = ratio[8] - ratio[4]
+            if delta_m <= 0:
+                raise ValueError(f"{name}: W8 must cost more payload than W4")
+            entry["lambda"] = (scores["4"] - scores["8"]) / (omega * delta_m)
+            entry["lambda_status"] = "ok"
+        rho = row.get("rho")
+        if rho is not None:
+            if set(rho) != {"4", "8"} or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0
+                                             for v in rho.values()):
+                raise ValueError(f"{name}: expected positive measured rho for '4' and '8'")
+            # Doc 22 10.1: a W8 that is also slower than W4 is vetoed, however cheap its sensitivity.
+            entry["veto_upgrade"] = rho["8"] > rho["4"]
+        rows.append(entry)
+    rows.sort(key=lambda entry: (entry["lambda"] is None, -(entry["lambda"] or 0.0), entry["group"]))
+    return rows
 
 
 def shortlist(groups, top, budget, objective):
@@ -35,7 +97,8 @@ def shortlist(groups, top, budget, objective):
     gain = "saved_bytes" if objective == "size" else "saved_us"
     choices = ranked(hotspots, gain)[:budget]
     return {"size_hotspots": size, "time_hotspots": time, "selected": choices,
-            "pending_gain_evidence": sorted(name for name in hotspots if groups[name].get(gain) is None)}
+            "pending_gain_evidence": sorted(name for name in hotspots if groups[name].get(gain) is None),
+            "shadow_prices": shadow_prices(groups)}
 
 
 def next_experiment(items, state, spec):
