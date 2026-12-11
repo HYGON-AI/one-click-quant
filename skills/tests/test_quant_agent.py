@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import profile_kernel_trace
 import quant_agent
 from weight_inventory import inventory
-from shortlist_hotspots import shortlist
+from shortlist_hotspots import shadow_prices, shortlist
 
 
 class HotspotTest(unittest.TestCase):
@@ -32,6 +32,59 @@ class HotspotTest(unittest.TestCase):
         self.assertEqual(result["selected"], ["large"])
         self.assertEqual(shortlist(groups, 1, 1, "latency")["selected"], ["hot"])
         self.assertEqual(shortlist(groups, 2, 0, "size")["selected"], [])
+
+
+class ShadowPriceTest(unittest.TestCase):
+    def setUp(self):
+        self.groups = {
+            "experts": {"eligible": True, "payload_bytes": 800, "weighted_gemm_us": 100,
+                        "bits_current": 4, "proxy_scores": {"4": 10.0, "8": 2.0}},
+            "lm_head": {"eligible": True, "payload_bytes": 2, "weighted_gemm_us": 3,
+                        "bits_current": 8, "proxy_scores": {"4": 9.0, "8": 1.0}},
+            "protected": {"eligible": False, "payload_bytes": 198},
+        }
+
+    def test_same_sensitivity_gain_ranks_by_what_the_volume_costs(self):
+        rows = {row["group"]: row for row in shadow_prices(self.groups)}
+        # Protected and non-GEMM rows still divide omega; tau only sums attributed time.
+        self.assertAlmostEqual(rows["experts"]["omega"], 0.8)
+        self.assertAlmostEqual(rows["protected"]["omega"], 0.198)
+        self.assertAlmostEqual(rows["experts"]["tau"], 100 / 103)
+        self.assertIsNone(rows["protected"]["tau"])
+        # Equal delta sigma, 400x the volume share: upgrading the small row is the cheap buy.
+        self.assertAlmostEqual(rows["lm_head"]["lambda"], 8000.0)
+        self.assertAlmostEqual(rows["experts"]["lambda"], 10.0)
+        self.assertEqual([row["group"] for row in shadow_prices(self.groups)],
+                         ["lm_head", "experts", "protected"])
+        self.assertEqual(rows["protected"]["lambda_status"], "no_proxy_scores")
+        self.assertEqual(rows["experts"]["payload_model"], "proportional")
+
+    def test_measured_payload_overrides_the_proportional_shortcut(self):
+        self.groups["experts"].update(payload_bytes_current=800, payload_bytes_by_bits={"4": 800, "8": 1500})
+        row = next(r for r in shadow_prices(self.groups) if r["group"] == "experts")
+        self.assertEqual(row["payload_model"], "measured")
+        self.assertAlmostEqual(row["lambda"], 8.0 / (0.8 * 0.875))
+
+    def test_a_slower_w8_is_vetoed_however_cheap_its_sensitivity(self):
+        self.groups["lm_head"]["rho"] = {"4": 1.0, "8": 1.4}
+        rows = {row["group"]: row for row in shadow_prices(self.groups)}
+        self.assertTrue(rows["lm_head"]["veto_upgrade"])
+        self.assertNotIn("veto_upgrade", rows["experts"])
+
+    def test_unusable_sensitivity_evidence_is_refused(self):
+        for mutation in ({"proxy_scores": {"4": 10.0}},
+                         {"proxy_scores": {"4": 10.0, "8": float("nan")}},
+                         {"bits_current": 0},
+                         {"payload_bytes_by_bits": {"4": 800, "8": 400}, "payload_bytes_current": 800}):
+            with self.subTest(mutation=sorted(mutation)):
+                groups = json.loads(json.dumps(self.groups))
+                groups["experts"].update(mutation)
+                with self.assertRaises(ValueError):
+                    shadow_prices(groups)
+
+    def test_shortlist_carries_the_table(self):
+        self.assertEqual([row["group"] for row in shortlist(self.groups, 1, 1, "size")["shadow_prices"]],
+                         ["lm_head", "experts", "protected"])
 
 
 class RoundTest(unittest.TestCase):

@@ -252,7 +252,7 @@ python3 ./skills/scripts/plan_to_scheme.py \
    对其他目标按用户约定的模块范围和粒度构建固定配方，核对落盘格式、TP 和实际内核，完成长生成与同版本原版的全量 EvalScope HumanEval 验收（见 `04` §3.2）。可复用同口径且证据完整的达标产物。精度未达标时先修复精度；通过后保留该权重和证据作为回退点。固定原版教师、目标设备、负载和预算。沿用用户指定的目标，默认优先实际权重体积。未给预算时，达标参考之外最多再构建三个不同候选，分配给最有机会的热点、草稿和组合复验。
 2. **整模盘点，仅为热点安排实验。** 对达标参考执行 `python3 skills/scripts/weight_inventory.py "$REFERENCE" > "$WORK/weight-bytes.json"`。按实际张量字节占整模的比例排序，含 scale 和打包填充，绑定到同一存储的权重只计一次。工具按角色初分，结合 `report_quant_coverage.py --src "$SOURCE_MODEL" --artifact "$REFERENCE" --detail "$WORK/coverage.json"`、header 的 data_offsets 和加载映射，将粗粒度角色和 other 细分到可独立部署的模块组。主模型与独立草稿分别盘点。保护项和非 GEMM 项也计入体积分母。
    有代表性负载时，在**实际目标设备**按 §10 将 prefill/decode 的物理 GEMM 调用归因，按业务频率加权的累计耗时生成第二张榜。只给榜首热点按 TP 后的真实形状微测候选内核。对两榜前列取并集并去重，在预算内按预计可省字节或可省耗时选少数组；分别记录排名、预计收益、实测依据和入选理由。无可归因 Trace 时按体积推进并标记速度待测。其余组沿用参考格式，在覆盖表记录原因，热点耗尽即停止。
-   记录归因后的组表（JSON 对象，键为去重的物理组名）。每组含 `payload_bytes`、`eligible`，有映射证据时填写 `weighted_gemm_us`；两榜靠前的组再填写预计净节省的 `saved_bytes` 或同形状实测推算的 `saved_us`。同一融合调用仅计一次。未知值省略，负收益如实保留。运行 `python3 skills/scripts/shortlist_hotspots.py "$WORK/groups.json" --top "$RANK_DEPTH" --budget "$BUILD_BUDGET" --objective size`（速度用 `latency`）。首次可只取两张榜找微测对象；补上收益再执行，只有目标收益为正的热点进入 selected。top 是每张榜的取数深度，budget 是本轮可用于主模型的剩余构建名额。
+   记录归因后的组表（JSON 对象，键为去重的物理组名）。每组含 `payload_bytes`、`eligible`，有映射证据时填写 `weighted_gemm_us`；两榜靠前的组再填写预计净节省的 `saved_bytes` 或同形状实测推算的 `saved_us`。有代理分时另填 `bits_current` 与 `proxy_scores`，同一次运行即按 §10.1 输出 `omega` / `tau` / `lambda` 表。`omega` 的分母是全部组（含保护项与非 GEMM），`tau` 的分母只含已归因到设备时间的组，未归因的组留空而不计零。同一融合调用仅计一次。未知值省略，负收益如实保留。运行 `python3 skills/scripts/shortlist_hotspots.py "$WORK/groups.json" --top "$RANK_DEPTH" --budget "$BUILD_BUDGET" --objective size`（速度用 `latency`）。首次可只取两张榜找微测对象；补上收益再执行，只有目标收益为正的热点进入 selected。top 是每张榜的取数深度，budget 是本轮可用于主模型的剩余构建名额。
 3. **先降一档，再决定是否继续。** 用户允许扩围时，只对入围的融合/绑定组开放精确目标；保留用户硬保护、非目标权重和未开放的源 ignore。新增 BF16/FP8 线性投影先试逐通道 W8A8（动态逐 token INT8 激活）。FP8 转 INT8 同为 8 位，先核实载荷或内核收益。W8 入围并验证精度后，有进一步收益才试 W4A8。每轮只改一项。固定 W8 的一组直接生成精确配方；可选 W4/W8 时才对开放组运行 AutoQuantize，遵守融合约束和用户位宽预算。路由专家的混搜遵循第 1 步的精度回退条件；4.2 bit 是混搜预算示例，固定全 W4A8 首轮不调用位宽求解器。位宽预算仅对声明的搜索范围计算；固定 W8 实验单列并核对整模预算。复用同位宽计划。未覆盖的专家先补校准，仍不足则保留参考。记录工具提交、目标路径及每组原格式、可选位宽和实际位宽。组间取舍按 §10.1 的 `λ` 排序，敏感度预算按 §10.2 取默认值。
 
 4. **按完整模块表构建。** 使用 AutoQuantize 时，在分析环境先用 `utils.auto_quantize.api.load_plan(path)` 校验成本、分组、形状元数据，按 §6 核对模型身份。极致模式运行下方转换，执行依据为 `module_bits`。输出只含明确命名的 W4/W8 目标和实际激活配置，保留同角色中的逐层例外。通用 Linear 且名称一致时，将该 JSON 作为 `GPTQModifier(config_groups=groups, ignore=protected)` 的 config_groups 输入既有 oneshot 校准与打包链。特殊 MoE/TP 路径按实际物理权重别名翻译到可用 packer，映射表逐项对账。用户要求独立于 examples 时，使用仓库通用入口，在 adapter 或打包层补齐缺失映射。无法表达某组时在任务 checkout 扩展 packer 或保留参考方案并注明。每个目标必须恰好命中，核对 pack 后位宽、scale、保护层及真实运行时分发。可用下方 `--verify-plan` 对账搜索范围内的落盘位宽，非零退出时定位缺失或冲突。名称不一致时按已核实映射传 `--module-map`，JSON 值是实际张量的规范化键列表（例如 `{"lm_head":["head.weight"]}`）。源精度、布局或别名使脚本无法推断时，用后端 packer、原始形状和 scale 取证，仍无法证明则保留待验证状态。该对账只验证存储，A8 分发另行取证。角色级多数票与 Top-10 摘要只用于解释。
@@ -298,6 +298,8 @@ s.t.  Σ ω_i · m_i(x_i) ≤ B      m_i(x) = b_i(x) / b_i(x_cur)
 ```
 
 `λ` 是「多花 1% 整模体积换回多少敏感度」。按 `λ` 降序花掉 W8 预算，用完即止。
+
+`shortlist_hotspots.py` 的 `shadow_prices` 段直接输出这张表：组表每行补上 `bits_current` 与 `proxy_scores`（键为 `"4"` / `"8"`，取 `autoquantize_plan.json` 的本组代理分），即按 `λ` 降序列出 `omega`、`tau`、`lambda`。载荷比默认按位数正比折算并标记 `payload_model: "proportional"`；给出 `payload_bytes_current` 与 `payload_bytes_by_bits` 时改用真实字节，标记 `measured`。有实测 `rho`（`{"4":…, "8":…}`）时附 `veto_upgrade`。缺代理分的行 `lambda` 为 `null` 并排在末尾，不参与排序。
 
 - `λ` 大：升 W8 划算。
 - `λ` 小：锁 W4——不敏感，或体积太贵。已是 `bits_ref = 4` 的组升 W8 等于整模翻倍，`λ` 天然最低。
