@@ -34,15 +34,13 @@ description: >-
 - 普通量化按约定范围构建，校验产物与实际内核，做长生成检查和相对同版本原版的 EvalScope HumanEval 验收。超线先修复精度。已有同口径达标权重和证据可直接复用。
 - **极致量化**。读 [Loop_Optimization](../utils/Loop_Optimization/README.md) 并从执行仓库根调用以下入口。新模型先建立已验收参考，已有权重核对证据后复用。范围内路由专家首轮默认全 W4A8，保护项和用户指定配方优先。后续以实测加权算子耗时最小化为目标，自动选择 W4A8/W8A8。Agent 生成规格、接入目标后端，默认使用本地梯度评分，可选 Aumann–Shapley。普通参考按 1 个百分点验收。动态扩大或收紧搜索范围，允许跨过参考分数，实际 KL 默认只记录。每轮保留已验收的最快权重，直到没有更快组合、达到计时下界或次数用尽。用户无需给平均位宽、权重字节预算或逐层名单。按原始教师核验全量 HumanEval，报告最优已验收权重、负载、计时覆盖及停止原因。
 
-原始 DeepSeek-V4.1 MXFP4 在 B200 TP4 上按 [原版入口](../utils/quant_adapters/dsv41/FROM_SOURCE.md) 生成 request.yaml。用户指定 BW1000、BW1100 或 BW1300 推理时，填写 target_device，保留 device 为实际测量机器，读取 [设备精度配置](../utils/Loop_Optimization/config/target_devices.json)。主模型和草稿专家从逐通道 W4A8 开始，允许 W8A8，禁止 MXFP4 成为部署候选。用户额外禁止 INT8 权重时才指定 --target-policy w4-only。部署机和测量机不同时明确标注尚未实测部署性能。
+**新模型接入。** 先读 [极致量化接入说明](references/23-checkpoint-search.md)。在任务目录准备适配器和 `loop.json`，用 `adapter` 指向适配器文件。只有原始模型时，省略 `checkpoint` 并实现 `bootstrap` 建立普通参考。已有参考时填写 `checkpoint`，核验原始教师、模板、运行后端和评测记录。
 
-```bash
-python3 -m utils.Loop_Optimization --request "$WORK/request.yaml" --out "$WORK/raw"
-```
+**设备与热点。** 用 `context.hardware` 记录实际测量设备。部署在 BW1000、BW1100 或 BW1300 时设置 `target_device`，按[设备精度配置](../utils/Loop_Optimization/config/target_devices.json)限制低精度候选。测量设备与部署设备不同时，明确标注目标设备性能待验证。
 
-从同目录的已验收 w4-only 参考继续时，追加 --reference-policy w4-only。汇报时分别给出普通参考、第二阶段提案轮数、真实构建数量及上限、最终交付所属阶段。没有实际构建第二阶段候选时明确说明沿用普通参考。
+**自动扩展。** 设置 `auto_expand` 为 true，单进程前向实现 `profile_workloads`，多进程服务用 `profile_traces` 核对各 TP rank。对 GEMM、分组 GEMM、BMM 和查表算子按业务权重 × 调用次数 × 单次中位耗时排序。检查共享和融合关系，补齐权重绑定和内核证据。对初测有收益的新组建议设置 `expansion.confirm_rounds` 为 5，复测稳定后再构建整模。
 
-**新模型的极致量化由 Agent 自主适配。** 先读 [全模型热点与扩展](references/23-checkpoint-search.md#热点采集与复测)。Agent 从加载器、实际前向和目标后端生成本地 adapter 与规格，用户无需提供模块名、内核名或逐层位宽。单进程前向用 profile_workloads，多进程服务可用 profile_traces 核对各 TP rank。新模型对初测有收益的组建议设置 expansion.confirm_rounds 为 5，复测稳定后才构建整模。模型专用后端和回归测试按 [适配器目录](../utils/quant_adapters/README.md) 独立维护。优先按业务权重 × 调用次数 × 单次中位耗时汇总所有权重相关 GEMM、分组 GEMM、BMM 和查表。锁定共享与融合关系，无法归因时补绑定和 trace。对缺后端的热点先做最小适配和真实形状探测。可运行时用通用 --spec 入口开启 auto_expand 并检查 expansion.json。只有已测表达到下界时仍需检查尚未入围的热点。DSV4.1 专用 --request 输出的 hotspots.json 是扩展线索，不能把已支持组覆盖率当成全模型覆盖率。
+**结果核对。** 查阅 `hotspots.json` 和 `expansion.json`，区分已覆盖、未归因和待探测的组。报告普通参考、第二阶段提案轮数、实际构建数量及上限、最终交付所属阶段。没有第二阶段候选晋级时明确说明沿用普通参考。
 
 普通量化沿用原流程。通用极致量化运行命令如下。
 
