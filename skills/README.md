@@ -37,7 +37,8 @@
 | 文档 | 何时读 |
 |------|--------|
 | [20-analysis.md](references/20-analysis.md) | `main.py --analysis` 敏感层诊断 |
-| [22-auto-quantize.md](references/22-auto-quantize.md) | 极致 MoE 先验证全路由专家 W4A8，精度超线再回退敏感组，达标后按体积和 GEMM 耗时筛热点，DSpark 草稿 MoE 试验与组合验收 |
+| [22-auto-quantize.md](references/22-auto-quantize.md) | 普通 AutoQuantize 和历史位宽计划 |
+| [Loop_Optimization](../utils/Loop_Optimization/README.md) | 极致 W4A8，目标设备计时、Aumann–Shapley 或梯度评分、整数规划、组合验收与回退 |
 | [experiences.md](references/experiences.md) | 易误读边界（不重复正文流程） |
 
 ## 脚本
@@ -56,7 +57,3 @@
 | [scripts/plan_to_scheme.py](scripts/plan_to_scheme.py) | AutoQuantize plan → `autoquantize_scheme.json`（见 `22` §6） |
 | [scripts/score_quant_methods.py](scripts/score_quant_methods.py) | 读 `score_rubric.yaml` 计算匹配度，输出优劣表 |
 | [scripts/score_rubric.yaml](scripts/score_rubric.yaml) | **匹配度分值唯一来源**（说明见 `07`） |
-
-## 从已量化权重继续搜索
-
-收到已有量化 checkpoint 的极致量化任务时，使用 `quant_agent.py search`。按运行时运算发现候选、补测缺失证据、按模块影响快筛并保留已验收回退点。预算与停止规则见[已有 checkpoint 的多轮搜索](references/23-checkpoint-search.md)。

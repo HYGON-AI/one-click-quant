@@ -281,6 +281,8 @@ SGLang 需支持输入 top-logprobs 和指定 ID 的输入 logprobs；按 `--blo
 
 #### 逐轮改配方与选优
 
+极致量化走 [Loop_Optimization](../../utils/Loop_Optimization/README.md)，按目标负载加权算子耗时和精度验收选优。下面的 round 接口用于独立对照与旧实验复现。
+
 按任务目标选择一项变化，例如保留层、权重量化算法、校准回答来源、裁剪或 scale。复用原来的 KL 轨迹与教师缓存。校准答复对比可用下一节的配对工具。
 
 ```bash
@@ -299,7 +301,7 @@ Agent 将本轮参数写成 JSON，并保存实际配方及数据路径。命令
 
 **热点扩围模式。** 在 round JSON 中单列 `"expansion": {"objective": "payload_bytes", "max_kl_regression": 0.001}`。示例容差单位为 nat/token；在实验前按同配置重复测量波动与任务要求确定容差。与 `min_kl_gain` 二选一。脚本比较两侧真实 checkpoint 的张量载荷。候选最差 KL ≤ 参考最好 KL + 容差，且载荷严格减少，才入围。
 
-速度目标改用 `latency_ms`（越低越好）或 `throughput_tokens_s`（越高越好）。两侧各提供 `measure` 命令，argv 含对应 served_model，在相同负载上关闭 profiler 并重复测量。命令标准输出一个 JSON 对象，例如 `{"served_model":"candidate-id","metric":"latency_ms","value":14.2,"protocol":"<负载与测量配置指纹>"}`，保存原始 benchmark 日志。两侧协议须相同，metric 使用同一种统计量。入围结果只用于安排正式验收；组合后仍按原版验收精度、按已达标普通参考复核收益。独立草稿按 `22` §9 单独比较投机指标。
+速度目标改用 `latency_ms`（越低越好）或 `throughput_tokens_s`（越高越好）。两侧各提供 `measure` 命令，argv 含对应 served_model，在相同负载上关闭 profiler 并重复测量。命令标准输出一个 JSON 对象，例如 `{"served_model":"candidate-id","metric":"latency_ms","value":14.2,"protocol":"<负载与测量配置指纹>"}`，保存原始 benchmark 日志。两侧协议须相同，metric 使用同一种统计量。入围结果只用于安排正式验收；组合后仍按原版验收精度、按已达标普通参考复核收益。历史草稿实验见[兼容说明](../../utils/Loop_Optimization/LEGACY.md)。
 
 ### 配对校准原始回答和 BF16 回答
 

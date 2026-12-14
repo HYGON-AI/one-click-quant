@@ -135,7 +135,7 @@ ls preprocess/recipes/
 
 ### F2. MoE 大模型
 
-极致 MoE 的路由专家按 `22` §9 先验证固定全 W4A8，再按精度证据决定是否搜索 W8A8 回退组。下列通用选型用于其他 MoE 任务。
+极致 MoE 先核验目标路由专家全 W4A8 参考，再调用 [Loop_Optimization](../../utils/Loop_Optimization/README.md) 按目标算子计时联合选位宽。下列通用选型用于其他 MoE 任务。
 
 下面是未指定 GPTQ 时的常见升级路径。用户明确要求校准 GPTQ 时，初始方案按 D 直接评估并按 E 复用或扩展 MoE-Quant。
 

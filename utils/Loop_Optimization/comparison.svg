@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="412" viewBox="0 0 1100 412" role="img" aria-label="按四个 rank 的独立 trace 比较两层加权中位耗时，W8/W4 是更快且通过验收的组合"><rect width="1100" height="412" fill="#f4f8fb" rx="18"/><g font-family="Noto Sans SC,Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif">
+<text x="30" y="48" text-anchor="start" font-size="26" fill="#18354e" font-weight="700">两层路由专家的 decode 耗时</text>
+<text x="1064" y="47" text-anchor="end" font-size="19" fill="#415e77" font-weight="400">独立 trace  ·  µs / 步  ·  越短越快</text>
+<text x="201.0" y="98" text-anchor="middle" font-size="17" fill="#56718a" font-weight="400">0</text>
+<path d="M201.0 108V358" stroke="#d4deea"/>
+<text x="313.0" y="98" text-anchor="middle" font-size="17" fill="#56718a" font-weight="400">20</text>
+<path d="M313.0 108V358" stroke="#d4deea"/>
+<text x="425.0" y="98" text-anchor="middle" font-size="17" fill="#56718a" font-weight="400">40</text>
+<path d="M425.0 108V358" stroke="#d4deea"/>
+<text x="537.0" y="98" text-anchor="middle" font-size="17" fill="#56718a" font-weight="400">60</text>
+<path d="M537.0 108V358" stroke="#d4deea"/>
+<text x="649.0" y="98" text-anchor="middle" font-size="17" fill="#56718a" font-weight="400">80</text>
+<path d="M649.0 108V358" stroke="#d4deea"/>
+<text x="761.0" y="98" text-anchor="middle" font-size="17" fill="#56718a" font-weight="400">100</text>
+<path d="M761.0 108V358" stroke="#d4deea"/>
+<text x="30" y="147" text-anchor="start" font-size="20" fill="#18354e" font-weight="700">W8 / W8</text>
+<rect x="201" y="125" width="513.7559" height="30" rx="4" fill="#456f9a"/>
+<text x="727.7559" y="147" text-anchor="start" font-size="20" fill="#18354e" font-weight="700">91.74</text>
+<text x="833" y="147" text-anchor="start" font-size="20" fill="#456f9a" font-weight="700">参考  ·  162 / 164</text>
+<text x="30" y="210" text-anchor="start" font-size="20" fill="#18354e" font-weight="700">W4 / W8</text>
+<rect x="201" y="188" width="457.219" height="30" rx="4" fill="#8c9aaa"/>
+<text x="671.219" y="210" text-anchor="start" font-size="20" fill="#18354e" font-weight="700">81.65</text>
+<text x="833" y="210" text-anchor="start" font-size="20" fill="#5a697b" font-weight="700">空答  ·  未测</text>
+<text x="30" y="273" text-anchor="start" font-size="20" fill="#18354e" font-weight="700">W4 / W4</text>
+<rect x="201" y="251" width="396.5626" height="30" rx="4" fill="#be6930"/>
+<text x="610.5626" y="273" text-anchor="start" font-size="20" fill="#18354e" font-weight="700">70.81</text>
+<text x="833" y="273" text-anchor="start" font-size="20" fill="#be6930" font-weight="700">超线  ·  158 / 164</text>
+<text x="30" y="336" text-anchor="start" font-size="20" fill="#18354e" font-weight="700">W8 / W4</text>
+<rect x="201" y="314" width="443.29319999999996" height="30" rx="4" fill="#007669"/>
+<text x="657.2932" y="336" text-anchor="start" font-size="20" fill="#18354e" font-weight="700">79.16</text>
+<text x="833" y="336" text-anchor="start" font-size="20" fill="#007669" font-weight="700">入选  ·  161 / 164</text>
+<text x="30" y="390" text-anchor="start" font-size="18" fill="#486379" font-weight="400">位宽顺序为第 38 层 / 第 39 层。原版 162 题，极致量化至少通过 159 题。</text>
+</g></svg>

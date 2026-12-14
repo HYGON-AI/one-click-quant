@@ -1,0 +1,5 @@
+{
+  "BW1000": {"allowed_low_precision": ["int4", "int8"]},
+  "BW1100": {"allowed_low_precision": ["int4", "int8"]},
+  "BW1300": {"allowed_low_precision": ["int4", "int8"]}
+}

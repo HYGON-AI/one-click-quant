@@ -4,7 +4,7 @@ description: >-
   one-click-quant 仓库的一键量化使用指南，覆盖量化历史适配判定、Dense/MoE/超大模型链路、
   已适配方案菜单、客户自提评估、未适配推荐、llmc/examples/MoE-Quant 三类路径、
   模型准备、量化执行、preprocess（QuaRot/AWQ/Smooth 可开条件）、scheme 扩展、
-  极致量化、逐层混合 W4A8/W8A8、目标服务适配、Trace、配方迭代与教师轨迹 KL 快筛、量化覆盖汇总、HumanEval 验收（pass@1 掉点门槛为普通量化 1 个百分点、极致量化 2 个百分点）、精度调优排查。
+  极致量化（Loop_Optimization、Aumann–Shapley、梯度评分、目标卡算子实测）、逐层混合 W4A8/W8A8、目标服务适配、Trace、配方迭代与教师轨迹 KL 快筛、量化覆盖汇总、HumanEval 验收（pass@1 掉点门槛为普通量化 1 个百分点、极致量化 2 个百分点）、精度调优排查。
   当涉及 one-click-quant、新模型、未适配模型、已适配模型、量化方案推荐、客户自定义方案评估、
   模型量化方法推荐、method-model-map、preprocess 是否需要、main.py、llmc、examples、MoE-Quant、
   slimquant、--scheme、--alg、model_free_ptq、preprocess recipe、adapter、quant_templates.yaml、
@@ -32,8 +32,23 @@ description: >-
 使用本仓脚本完成流程。用户给了可用服务或容器时直接复用。只有镜像时，按 [01](references/01-env-docker.md) 准备环境，用实际模型和量化加载入口启动服务，再按 [04 §3.1.1](references/04-verify-eval.md#311-服务适配与冒烟) 核对模型身份、TP 和量化分发。模型加载失败时，按该节定位和适配后复跑冒烟。
 
 - 普通量化按约定范围构建，校验产物与实际内核，做长生成检查和相对同版本原版的 EvalScope HumanEval 验收。超线先修复精度。已有同口径达标权重和证据可直接复用。
-- 极致 MoE 的首轮对范围内全部路由专家固定 W4A8，直接生成精确目标配方。仅在可比实测出现精度问题时搜索敏感组并回退 W8A8；用户明确指定混合位宽时按其约束执行。取得达标参考后，执行 [22 §9–10](references/22-auto-quantize.md)：按实际权重体积占比和业务累计 GEMM 耗时筛选，只为有收益的少数热点构建候选。新增 BF16/FP8 主干投影先试 W8A8；使用 DSpark 且草稿含 MoE 时，另验草稿专家 W4A8 和真实投机解码。
-- 用 [单项迭代与验收](references/04-verify-eval.md) 区分精度修复和扩围。前者比较教师 KL 改善，后者按预设 KL 容差和体积或速度收益入围。组合后重跑长生成及全量 HumanEval，相对普通量化参考验证收益。保留已达标参考与每轮证据，预算或热点耗尽时返回已验收最优产物。
+- **极致量化**。读 [Loop_Optimization](../utils/Loop_Optimization/README.md) 并从执行仓库根调用以下入口。新模型先建立已验收参考，已有权重核对证据后复用。范围内路由专家首轮默认全 W4A8，保护项和用户指定配方优先。后续以实测加权算子耗时最小化为目标，自动选择 W4A8/W8A8。Agent 生成规格、接入目标后端，默认使用本地梯度评分，可选 Aumann–Shapley。普通参考按 1 个百分点验收。动态扩大或收紧搜索范围，允许跨过参考分数，实际 KL 默认只记录。每轮保留已验收的最快权重，直到没有更快组合、达到计时下界或次数用尽。用户无需给平均位宽、权重字节预算或逐层名单。按原始教师核验全量 HumanEval，报告最优已验收权重、负载、计时覆盖及停止原因。
+
+原始 DeepSeek-V4.1 MXFP4 在 B200 TP4 上按 [原版入口](../utils/quant_adapters/dsv41/FROM_SOURCE.md) 生成 request.yaml。用户指定 BW1000、BW1100 或 BW1300 推理时，填写 target_device，保留 device 为实际测量机器，读取 [设备精度配置](../utils/Loop_Optimization/config/target_devices.json)。主模型和草稿专家从逐通道 W4A8 开始，允许 W8A8，禁止 MXFP4 成为部署候选。用户额外禁止 INT8 权重时才指定 --target-policy w4-only。部署机和测量机不同时明确标注尚未实测部署性能。
+
+```bash
+python3 -m utils.Loop_Optimization --request "$WORK/request.yaml" --out "$WORK/raw"
+```
+
+从同目录的已验收 w4-only 参考继续时，追加 --reference-policy w4-only。汇报时分别给出普通参考、第二阶段提案轮数、真实构建数量及上限、最终交付所属阶段。没有实际构建第二阶段候选时明确说明沿用普通参考。
+
+**新模型的极致量化由 Agent 自主适配。** 先读 [全模型热点与扩展](../utils/Loop_Optimization/HOTSPOTS.md)。Agent 从加载器、实际前向和目标后端生成本地 adapter 与规格，用户无需提供模块名、内核名或逐层位宽。单进程前向用 profile_workloads，多进程服务可用 profile_traces 核对各 TP rank。新模型对初测有收益的组建议设置 expansion.confirm_rounds 为 5，复测稳定后才构建整模。模型专用后端和回归测试按 [适配器目录](../utils/quant_adapters/README.md) 独立维护。优先按业务权重 × 调用次数 × 单次中位耗时汇总所有权重相关 GEMM、分组 GEMM、BMM 和查表。锁定共享与融合关系，无法归因时补绑定和 trace。对缺后端的热点先做最小适配和真实形状探测。可运行时用通用 --spec 入口开启 auto_expand 并检查 expansion.json。只有已测表达到下界时仍需检查尚未入围的热点。DSV4.1 专用 --request 输出的 hotspots.json 是扩展线索，不能把已支持组覆盖率当成全模型覆盖率。
+
+普通量化沿用原流程。通用极致量化运行命令如下。
+
+```bash
+python3 -m utils.Loop_Optimization --spec "$WORK/loop.json" --out "$WORK/loop"
+```
 
 ## 执行
 
@@ -130,7 +145,3 @@ python3 ./skills/scripts/score_quant_methods.py --model <HF目录> --quant-root 
 `model_xray` 无非零退出码语义，读其 JSON。`<期望值>` 对照 `04` §1.1（多为 `compressed-tensors`）。AutoQuantize 普通角色方案见 `22` §6，极致模式逐模块精确目标见 §9。
 `score_quant_methods`：工程匹配度；改分见 `07`；推荐阶段按 `06` 展示。
 `report_quant_coverage` 在产物校验后运行（`04` §2.1），默认按角色汇总和按需导出全量明细。
-
-## 从已量化权重继续搜索
-
-收到已有量化 checkpoint 的极致量化任务时，使用 `quant_agent.py search`。按运行时运算发现候选、补测缺失证据、按模块影响快筛并保留已验收回退点。预算与停止规则见[已有 checkpoint 的多轮搜索](references/23-checkpoint-search.md)。
