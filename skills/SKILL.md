@@ -42,7 +42,7 @@ python3 -m utils.Loop_Optimization --request "$WORK/request.yaml" --out "$WORK/r
 
 从同目录的已验收 w4-only 参考继续时，追加 --reference-policy w4-only。汇报时分别给出普通参考、第二阶段提案轮数、真实构建数量及上限、最终交付所属阶段。没有实际构建第二阶段候选时明确说明沿用普通参考。
 
-**新模型的极致量化由 Agent 自主适配。** 先读 [全模型热点与扩展](../utils/Loop_Optimization/HOTSPOTS.md)。Agent 从加载器、实际前向和目标后端生成本地 adapter 与规格，用户无需提供模块名、内核名或逐层位宽。单进程前向用 profile_workloads，多进程服务可用 profile_traces 核对各 TP rank。新模型对初测有收益的组建议设置 expansion.confirm_rounds 为 5，复测稳定后才构建整模。模型专用后端和回归测试按 [适配器目录](../utils/quant_adapters/README.md) 独立维护。优先按业务权重 × 调用次数 × 单次中位耗时汇总所有权重相关 GEMM、分组 GEMM、BMM 和查表。锁定共享与融合关系，无法归因时补绑定和 trace。对缺后端的热点先做最小适配和真实形状探测。可运行时用通用 --spec 入口开启 auto_expand 并检查 expansion.json。只有已测表达到下界时仍需检查尚未入围的热点。DSV4.1 专用 --request 输出的 hotspots.json 是扩展线索，不能把已支持组覆盖率当成全模型覆盖率。
+**新模型的极致量化由 Agent 自主适配。** 先读 [全模型热点与扩展](references/23-checkpoint-search.md#热点采集与复测)。Agent 从加载器、实际前向和目标后端生成本地 adapter 与规格，用户无需提供模块名、内核名或逐层位宽。单进程前向用 profile_workloads，多进程服务可用 profile_traces 核对各 TP rank。新模型对初测有收益的组建议设置 expansion.confirm_rounds 为 5，复测稳定后才构建整模。模型专用后端和回归测试按 [适配器目录](../utils/quant_adapters/README.md) 独立维护。优先按业务权重 × 调用次数 × 单次中位耗时汇总所有权重相关 GEMM、分组 GEMM、BMM 和查表。锁定共享与融合关系，无法归因时补绑定和 trace。对缺后端的热点先做最小适配和真实形状探测。可运行时用通用 --spec 入口开启 auto_expand 并检查 expansion.json。只有已测表达到下界时仍需检查尚未入围的热点。DSV4.1 专用 --request 输出的 hotspots.json 是扩展线索，不能把已支持组覆盖率当成全模型覆盖率。
 
 普通量化沿用原流程。通用极致量化运行命令如下。
 

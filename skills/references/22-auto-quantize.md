@@ -241,4 +241,4 @@ python3 ./skills/scripts/plan_to_scheme.py \
 
 ## 9. 极致量化入口
 
-新模型和已有参考统一调用 [utils/Loop_Optimization](../../utils/Loop_Optimization/README.md)。普通 AutoQuantize 的位宽计划与旧规格复现见[兼容说明](../../utils/Loop_Optimization/LEGACY.md)。
+新模型和已有参考统一调用 [utils/Loop_Optimization](../../utils/Loop_Optimization/README.md)。规格、热点采集和计时格式见[极致量化接入说明](23-checkpoint-search.md)。
