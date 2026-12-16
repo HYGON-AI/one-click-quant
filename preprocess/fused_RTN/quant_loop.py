@@ -44,7 +44,9 @@ from preprocess.fused_RTN.context import make_fused_ctx
 from preprocess.fused_RTN.ep_sync import gather_objects, sync_ep_outcome
 from preprocess.fused_RTN.layer_flex import apply_layer_flex
 from preprocess.fused_RTN.layer_quarot import LayerQuaRotSession
-from preprocess.fused_RTN.model_adapters import (
+from preprocess.fused_RTN.models import (
+    FusedModelPolicy,
+    get_fused_policy,
     load_checkpoint_config,
     resolve_checkpoint_adapter,
 )
@@ -293,6 +295,7 @@ def write_globals(
         naming=naming,
         owned_layers=None,
         globals_bucket=True,
+        act_stats=getattr(ns, "_act_stats", None),
     )
     if session is not None:
         session.apply_job_non_layer(store, ctx)
@@ -345,14 +348,13 @@ def run_layer(
     size_cache: Optional[Dict[str, int]] = None,
     layer_budget_bytes: int = 0,
     write_shared: bool = True,
+    model_policy: Optional[FusedModelPolicy] = None,
 ) -> Tuple[int, int]:
     """Pack one decoder block, streaming it in size-bounded groups when needed.
 
-    Qwen3.8-Flash-Next layer 1 carries the PLE n-gram embedding: 128 shards of
-    ``[156250, 2560]`` BF16 = ~100 GiB. Materialising the whole block at once
-    neither fits host RAM nor the device, so the block is split into groups
-    under ``layer_budget_bytes``. That is only allowed when the recipe applies
-    no whole-layer transform (QuaRot / flex need the complete block).
+    Transform dependencies stay together. A model policy may identify untouched
+    tensors that can bypass Flex and stream directly into RTN. Unknown dependency
+    graphs and rotations keep the conservative whole-block requirement.
     """
     prefix = naming.prefixes[block_idx]
     keys = sorted(layer_io.logical_tensor_keys(loader.weight_map, prefix))
@@ -366,13 +368,31 @@ def run_layer(
         str(ns.model), loader.weight_map, owned, cache=size_cache
     )
     groups = layer_io.plan_groups(owned, sizes, budget_bytes=int(layer_budget_bytes))
+    passive_keys: Set[str] = set()
     if len(groups) > 1:
-        if session is not None or flex_names:
+        if session is None and flex_names:
+            policy = model_policy if model_policy is not None else FusedModelPolicy()
+            active, passive = policy.split_preprocess_keys(
+                owned, recipe, flex_names, preprocess_adapter_name=adapter.name
+            )
+            active_bytes = sum(sizes[k] for k in active)
+            if passive and active_bytes <= layer_budget_bytes:
+                passive_keys = set(passive)
+                groups = ([active] if active else []) + layer_io.plan_groups(
+                    passive, sizes, budget_bytes=int(layer_budget_bytes)
+                )
+                logger.info(
+                    "layer %s: Flex dependencies %.2f GiB kept together; "
+                    "%s passthrough tensors stream directly into RTN",
+                    block_idx, active_bytes / 1024**3, len(passive),
+                )
+        if session is not None or (flex_names and not passive_keys):
             raise ValueError(
                 f"layer {block_idx} needs {sum(sizes.values()) / 1024**3:.1f} GiB but the "
                 f"budget is {int(layer_budget_bytes) / 1024**3:.1f} GiB; streaming a block "
-                "is only safe without whole-layer transforms (QuaRot/flex). Raise "
-                "--layer-budget-gb or drop the transforms."
+                "requires all transform dependencies together. Only tensors "
+                "declared safe by the model policy can bypass Flex. Raise --layer-budget-gb "
+                "to fit the dependencies or drop the transforms."
             )
         logger.info(
             "layer %s: %.1f GiB in %s tensors -> %s streamed group(s)",
@@ -392,7 +412,7 @@ def run_layer(
             recipe=recipe,
             text_config=text_config,
             session=session,
-            flex_names=flex_names,
+            flex_names=[] if set(group) <= passive_keys else flex_names,
             plan=plan,
             bits_map=bits_map,
             writer=writer,
@@ -462,6 +482,7 @@ def _run_layer_group(
         layer_ids={block_idx},
         naming=naming,
         owned_layers={block_idx},
+        act_stats=getattr(ns, "_act_stats", None),
     )
     if session is not None:
         session.apply_layer(store, ctx, block_idx)
@@ -509,9 +530,10 @@ def run_fused(ns: SimpleNamespace) -> None:
     if num_layers <= 0:
         raise ValueError("text_config.num_hidden_layers is missing/invalid")
 
+    recipe_mod.assert_save_dir_policy(
+        ns.save_dir, model_dir=model_dir, overwrite=bool(ns.overwrite_save_dir)
+    )
     runtime = init_runtime(ns)
-    if runtime.rank == 0:
-        recipe_mod.assert_save_dir_policy(ns.save_dir, overwrite=bool(ns.overwrite_save_dir))
 
     source = SafetensorsSource(model_dir)
     weight_map = source.load_index()
@@ -533,9 +555,17 @@ def run_fused(ns: SimpleNamespace) -> None:
         len(global_keys),
     )
 
-    refs = targets.module_refs_from_keys(all_logical)
     weight_dtype = str(getattr(ns, "weight_dtype", "int8") or "int8").lower()
     pack_format = str(getattr(ns, "pack_format", "slimquant") or "slimquant")
+    model_policy = get_fused_policy(ckpt_adapter)
+    model_policy.configure_fused_recipe(
+        recipe, bits=int(ns.bits), activation_bits=int(ns.activation_bits),
+        pack_format=pack_format, weight_dtype=weight_dtype,
+    )
+    model_metadata = model_policy.manifest_metadata()
+    leaves = targets.QUANTIZABLE_LEAVES | set(model_policy.additional_quantizable_leaves)
+    leaf_patterns = model_policy.additional_quantizable_leaf_patterns
+    refs = targets.module_refs_from_keys(all_logical, leaves=leaves, leaf_patterns=leaf_patterns)
     if weight_dtype == "fp8" and pack_format != "compressed-tensors":
         raise ValueError(
             "FP8 weights require --pack-format compressed-tensors "
@@ -550,6 +580,8 @@ def run_fused(ns: SimpleNamespace) -> None:
         activation_bits=int(ns.activation_bits),
         reconcile_ignore=bool(ns.reconcile_ignore),
         weight_dtype=weight_dtype,
+        leaves=leaves,
+        leaf_patterns=leaf_patterns,
     )
     if not plan.bits:
         raise ValueError(
@@ -558,6 +590,12 @@ def run_fused(ns: SimpleNamespace) -> None:
         )
 
     present_modules = sorted({ref.module for ref in refs})
+    # Validate metadata before writing any weights, including in --dry-run.
+    planned_qconfig = finalize.build_quantization_config(
+        plan, activation_bits=int(ns.activation_bits), adapter=ckpt_adapter,
+        present_modules=present_modules, pack_format=pack_format,
+        weight_dtype=plan.weight_dtype,
+    )
     bits_buckets: Dict[Optional[int], Dict[str, int]] = plan.bucketize(naming)
     round_scale_bf16 = bool(
         getattr(ns, "round_scale_bf16", None)
@@ -591,6 +629,10 @@ def run_fused(ns: SimpleNamespace) -> None:
                 "bare_fused_modules": len(plan.bare_modules),
                 "ignore_rules": plan.ignore,
                 "auto_added_ignore": plan.added_ignore,
+                "quantized_module_names": sorted(plan.bits),
+                **model_metadata,
+                "transforms": transform_names,
+                "compression_config": planned_qconfig,
                 "examples": {str(b): sorted(m for m, x in plan.bits.items() if x == b)[:10]
                              for b in sorted(set(plan.bits.values()))},
             },
@@ -598,10 +640,15 @@ def run_fused(ns: SimpleNamespace) -> None:
         ))
         return
 
+    from preprocess.calib import load_act_stats
+
+    ns._act_stats = load_act_stats(getattr(ns, "act_stats", None))
     dist_utils = _dist_utils_shim()
     if runtime.world_size > 1:
         dist_utils.barrier()
-    recipe_mod.prepare_save_dir(ns.save_dir, overwrite=bool(ns.overwrite_save_dir))
+    recipe_mod.prepare_save_dir(
+        ns.save_dir, model_dir=model_dir, overwrite=bool(ns.overwrite_save_dir)
+    )
     if runtime.world_size > 1:
         dist_utils.barrier()
 
@@ -721,6 +768,7 @@ def run_fused(ns: SimpleNamespace) -> None:
                 # write them; expert-parallel keeps replicated shared modules
                 # on rank0 only.
                 write_shared=layer_shared_writes,
+                model_policy=model_policy,
             )
             local_quantized += q
         writer.flush()
@@ -776,14 +824,7 @@ def run_fused(ns: SimpleNamespace) -> None:
                 ns.save_dir, world_size=runtime.world_size
             )
             finalize.write_index(ns.save_dir, weight_map_out)
-            qconfig = finalize.build_quantization_config(
-                plan,
-                activation_bits=int(ns.activation_bits),
-                adapter=ckpt_adapter,
-                present_modules=present_modules,
-                pack_format=pack_format,
-                weight_dtype=plan.weight_dtype,
-            )
+            qconfig = planned_qconfig
             if plan.weight_dtype == "fp8":
                 ckpt_adapter._ple_embedding_dtype = "fp8_e4m3"
             # side files first: a verbatim copy must never clobber the pack's
@@ -817,6 +858,11 @@ def run_fused(ns: SimpleNamespace) -> None:
                     "parallel_layout": layout,
                     "expert_split": expert_range is not None,
                     "round_scale_bf16": round_scale_bf16,
+                    "config_section": getattr(ckpt_adapter, "quant_config_section", "quantization_config"),
+                    **model_metadata,
+                    "preprocess_recipe": str(ns.preprocess_recipe),
+                    "transforms": transform_names,
+                    "act_stats": getattr(ns, "act_stats", None),
                 },
             )
             if ns.verify:
