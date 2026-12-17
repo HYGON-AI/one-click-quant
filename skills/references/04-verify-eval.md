@@ -1,7 +1,7 @@
 # 阶段4 产物校验与评测
 
 > 顺序为**产物契约 → 张量 dtype → 量化覆盖呈现（§2.1）→ 多候选 KL 快筛（§3.4）→ 入围产物 HumanEval 验收**。产物校验通过后做评测。
-> 验收要求为相对 BF16 基线的 HumanEval `pass@1` 掉点 **≤ 1 个百分点**（§3.2）。定位掉点用 `--analysis`（`20` / `05`）。
+> 验收要求为相对约定原版基线的 HumanEval `pass@1` 掉点，普通量化 **≤ 1 个百分点**，极致量化最终候选 **≤ 2 个百分点**（§3.2）。定位掉点用 `--analysis`（`20` / `05`）。
 
 ## 1. 产物契约（目录级）
 
@@ -223,9 +223,9 @@ python3 "$QUANT_SKILL/scripts/quant_agent.py" service --spec "$WORK/service-spec
 
 ### 3.2 HumanEval pass@1 验收
 
-量化交付必须完成 **OpenAI HumanEval 全量 164 题**，和同版本、同结构的 BF16 模型做配对比较。每题生成一条补全，通过该题全部单测即计为通过。掉点按百分比之差计算，**基线 pass@1 − 量化 pass@1 ≤ 1 个百分点**为达标，量化分数持平或提高也通过。按原始通过题数计算门槛。164 题中少通过 1 题达标，少通过 2 题超线。[HumanEval 官方评测说明](https://github.com/openai/human-eval#usage)
+量化交付必须完成 **OpenAI HumanEval 全量 164 题**，和同版本、同结构的原版模型做配对比较。每题生成一条补全，通过该题全部单测即计为通过。以基线 pass@1 减去候选 pass@1 计算绝对百分点差，使用原始题数判定。普通量化（standard）允许下降 1 个百分点，即全量 164 题最多净少通过 1 题。极致量化最终候选（extreme）允许下降 2 个百分点，即最多净少通过 3 题，少通过 4 题即超线。持平或提升均通过。[HumanEval 官方评测说明](https://github.com/openai/human-eval#usage)
 
-1. 完成 §1–2 产物校验。分别用目标推理引擎加载 BF16 和量化权重，提供 OpenAI 兼容的 Chat Completions 接口。冻结两侧模型身份、tokenizer、推理引擎版本、并行配置、聊天模板和思考模式，动态 A8 须核验实际内核。
+1. 完成 §1–2 产物校验。分别用目标推理引擎加载原版和候选权重，提供 OpenAI 兼容的 Chat Completions 接口。冻结两侧模型身份、tokenizer、推理引擎版本、并行配置、聊天模板和思考模式，动态 A8 须核验实际内核。
 2. 用 **EvalScope 原生 `humaneval`** 生成答案和运行官方单测。两侧使用同一 EvalScope 版本、`openai_humaneval` 题集快照、生成配置和判分沙箱。每题只生成一次，正式验收不截取题集。模型代码在无网络、非特权、受资源限制的 CPU 沙箱中执行。以下示例使用支持 `--sandbox` 的 EvalScope 1.13.0，API URL 为服务的 `/v1` 根地址。 [EvalScope HumanEval](https://evalscope.readthedocs.io/en/v1.13.0/benchmarks/humaneval.html) · [EvalScope Docker 沙箱](https://evalscope.readthedocs.io/en/v1.13.0/user_guides/sandbox.html)
 3. 保留两次运行的配置、预测、逐题 reviews 和官方报告。确认两份报告均完成 164 题且无执行错误，再用本仓 `report_humaneval_delta.py` 从原生 `reviews/<model_id>/humaneval_openai_humaneval.jsonl` 汇总双方通过题数和掉点。升级评测工具或更改配置时重跑 BF16 和候选。
 
@@ -240,12 +240,12 @@ run_humaneval() {
     --sandbox '{"enabled":true,"engine":"docker","default_config":{"network_enabled":false,"privileged":false,"memory_limit":"512m","cpu_limit":1}}' \
     --work-dir "$3"
 }
-run_humaneval "$BF16_MODEL_ID" "$BF16_API_URL" "$WORK/evalscope/bf16"
+run_humaneval "$BASELINE_MODEL_ID" "$BASELINE_API_URL" "$WORK/evalscope/baseline"
 run_humaneval "$QUANT_MODEL_ID" "$QUANT_API_URL" "$WORK/evalscope/quant"
 
-# 使用各次 EvalScope 日志中记录的实际 reviews 路径
+# 使用各次 EvalScope 日志中记录的实际 reviews 路径；极致量化最终候选设置 QUANT_MODE=extreme
 python3 "$QUANT_SKILL/scripts/report_humaneval_delta.py" \
-  --baseline-reviews "$BF16_EVALSCOPE_REVIEWS" --quant-reviews "$QUANT_EVALSCOPE_REVIEWS"
+  --mode "${QUANT_MODE:-standard}" --baseline-reviews "$BASELINE_EVALSCOPE_REVIEWS" --quant-reviews "$QUANT_EVALSCOPE_REVIEWS"
 ```
 
 退出码 0 表示通过精度门槛，1 表示掉点超线，2 表示缺失题目或输入无效。超线按 `00` F 或 `05` 定位并用同口径复测。题库、后端或隔离判分受阻时标为待验证。报告保留量化覆盖角色汇总、生成设定、逐题结果、超时、数据版本及对应的产物路径。
@@ -262,14 +262,14 @@ python3 "$QUANT_SKILL/scripts/report_ppl_delta.py" --baseline-ppl "$PPL_B" --qua
 
 ### 3.4 固定轨迹的 KL 快筛
 
-多候选搜索中，先对每个真实打包产物测输出分布，再让入围产物跑 §3.2。单个指定配方可直接验收。使用与 PTQ 校准、选层诊断及最终 HumanEval 分开的代表性提示，让同版本 BF16 教师生成一次回答。用生成时的原始 prompt ID 和输出 ID 拼接成 JSONL，每条形如 `{"token_ids":[18,21,37,41],"score_start":2}`，这里从下标 2 的第一个回答 token 开始评分。保留模板、特殊 token 和完整上下文。避免从生成文本重新分词。锁定轨迹哈希、教师权重指纹、词表及 ID 映射、软件版本、TP、长度和原始 logprobs 设置。BF16_REVISION 使用固定快照提交或已校验的分片 SHA256 清单摘要。PROTOCOL_HASH 取 tokenizer 文件哈希、模板、引擎版本、设备/TP 和运行参数清单的 SHA256。SGLang 对照服务配置取值，并锁定版本和模型路径，评分期间禁止热切换。不同候选复用同一份轨迹与缓存。
+多候选搜索中，先对每个真实打包产物测输出分布，再让入围产物跑 §3.2。单个指定配方可直接验收。使用与 PTQ 校准、选层诊断及最终 HumanEval 分开的代表性提示，让同版本原版教师生成一次回答。用生成时的原始 prompt ID 和输出 ID 拼接成 JSONL，每条形如 `{"token_ids":[18,21,37,41],"score_start":2}`，这里从下标 2 的第一个回答 token 开始评分。保留模板、特殊 token 和完整上下文。避免从生成文本重新分词。锁定轨迹哈希、教师权重指纹、词表及 ID 映射、软件版本、TP、长度和原始 logprobs 设置。TEACHER_REVISION 使用固定快照提交或已校验的分片 SHA256 清单摘要。PROTOCOL_HASH 取 tokenizer 文件哈希、模板、引擎版本、设备/TP 和运行参数清单的 SHA256。SGLang 对照服务配置取值，并锁定版本和模型路径，评分期间禁止热切换。不同候选复用同一份轨迹与缓存。
 
 在目标海光推理环境中执行。下面的两个服务也可在同一卡上先后启动。对 vLLM 可将两处 `--endpoint URL` 换成 `--vllm --engine-options '{"tensor_parallel_size":4}'`（TP 按现场替换），直接加载各自的模型。Python ≥ 3.10。
 
 ```bash
 KL="$QUANT_SKILL/scripts/score_trace_kl.py"
-common=(--traces "$TRACES" --cache "$TEACHER_CACHE" --teacher-model "$BF16_MODEL" --teacher-id "$BF16_REVISION" --protocol-id "$PROTOCOL_HASH")
-python3 "$KL" teacher "${common[@]}" --endpoint "$BF16_URL" --served-model "$BF16_MODEL"
+common=(--traces "$TRACES" --cache "$TEACHER_CACHE" --teacher-model "$TEACHER_MODEL" --teacher-id "$TEACHER_REVISION" --protocol-id "$PROTOCOL_HASH")
+python3 "$KL" teacher "${common[@]}" --endpoint "$TEACHER_URL" --served-model "$TEACHER_MODEL"
 python3 "$KL" score   "${common[@]}" --endpoint "$QUANT_URL" --served-model "$CANDIDATE"
 ```
 
@@ -280,6 +280,8 @@ SGLang 需支持输入 top-logprobs 和指定 ID 的输入 logprobs；按 `--blo
 在 KL 与客户目标的非劣候选上，用另一小组固定提示自由生成长答案，记录重复、截断、不能结束和输出退化，再对入围模型跑全量 HumanEval。主模型上的 KL 覆盖主模型 logits；草稿模块另测真实推测解码路径。报告注明缓存指纹、K、计分 token 数、KL、耗时、长生成检查及最终任务分数。[QDA 的候选评价与长生成检查](https://arxiv.org/html/2611.23388v1#S4.SS2)
 
 #### 逐轮改配方与选优
+
+极致量化走 [Loop_Optimization](../../utils/Loop_Optimization/README.md)，按目标负载加权算子耗时和精度验收选优。下面的 round 接口用于独立对照与旧实验复现。
 
 按任务目标选择一项变化，例如保留层、权重量化算法、校准回答来源、裁剪或 scale。复用原来的 KL 轨迹与教师缓存。校准答复对比可用下一节的配对工具。
 
@@ -295,7 +297,11 @@ Agent 将本轮参数写成 JSON，并保存实际配方及数据路径。命令
 | `build`, `check` | 候选的构建和检查命令，都在 argv 中指定同一个新产物路径。`check` 调用 `check_artifact.py`，按本轮范围结合 `report_quant_coverage.py` 对账 |
 | `repeats`, `min_kl_gain` | 两侧评分次数（默认各 2 次），以及更换参考方案所需的最小 KL 改善（默认 0 nat/token） |
 
-`score` 复用本节的 `score_trace_kl.py score`。SGLang 可用 `service` 和 `--endpoint` 配合。vLLM 进程内评分用 `--vllm`，`served_model` 填权重目录，此时省略 `service`。已有其他目标服务的评分器可复用同一 JSON 输出契约，记录实际后端配置。单个候选只需要一次构建，评分重复使用同一产物。必须匹配教师缓存、轨迹、评分口径与模型身份。新候选最差一次 KL 仍比参考最好一次低，且差值超过 `min_kl_gain`，才替换参考。`result.json` 记录改动、所有 KL 值、赢家与评分口径，配套目录含构建、检查、服务和逐次评分日志。失败时沿用已有参考。按用户预算迭代，清理前先保存证据。最终交付仍按 §3.2 验收。
+`score` 复用本节的 `score_trace_kl.py score`。SGLang 可用 `service` 和 `--endpoint` 配合。vLLM 进程内评分用 `--vllm`，`served_model` 填权重目录，此时省略 `service`。已有其他目标服务的评分器可复用同一 JSON 输出契约，记录实际后端配置。单个候选只需要一次构建，评分重复使用同一产物。必须匹配教师缓存、轨迹、评分口径与模型身份。默认精度修复模式下，新候选最差一次 KL 仍比参考最好一次低，且差值超过 `min_kl_gain`，才替换参考。`result.json` 记录改动、所有 KL 值、赢家与评分口径，配套目录含构建、检查、服务和逐次评分日志。失败时沿用已有参考。按用户预算迭代，清理前先保存证据。最终交付仍按 §3.2 验收。
+
+**热点扩围模式。** 在 round JSON 中单列 `"expansion": {"objective": "payload_bytes", "max_kl_regression": 0.001}`。示例容差单位为 nat/token；在实验前按同配置重复测量波动与任务要求确定容差。与 `min_kl_gain` 二选一。脚本比较两侧真实 checkpoint 的张量载荷。候选最差 KL ≤ 参考最好 KL + 容差，且载荷严格减少，才入围。
+
+速度目标改用 `latency_ms`（越低越好）或 `throughput_tokens_s`（越高越好）。两侧各提供 `measure` 命令，argv 含对应 served_model，在相同负载上关闭 profiler 并重复测量。命令标准输出一个 JSON 对象，例如 `{"served_model":"candidate-id","metric":"latency_ms","value":14.2,"protocol":"<负载与测量配置指纹>"}`，保存原始 benchmark 日志。两侧协议须相同，metric 使用同一种统计量。入围结果只用于安排正式验收；组合后仍按原版验收精度、按已达标普通参考复核收益。
 
 ### 配对校准原始回答和 BF16 回答
 
@@ -325,5 +331,5 @@ python3 "$QUANT_SKILL/scripts/prune_quant_candidates.py" --workspace "$RUN_DIR" 
 
 ## 4. 评测对比基线的纪律
 
-- 基线使用同版本、同结构、同层数的 BF16 源权重。mini 冒烟只能比较自己的同结构基线。
+- 基线使用同版本、同结构、同层数的约定原版。原生 MXFP4/FP8 报告注明实际格式，明确要求 BF16 对照时使用真实同版本 BF16。mini 冒烟只能比较自己的同结构基线。
 - 复用历史基线时，核对模型、题库、prompt、采样、后端和评分设置一致。评测路径改变后，重新跑两侧。

@@ -8,7 +8,7 @@ import sys
 
 
 TASK_IDS = {"HumanEval/{}".format(index) for index in range(164)}
-MAX_DROP_PP = 1
+MAX_DROP_PP_BY_MODE = {"standard": 1, "extreme": 2}
 
 
 def load_reviews(path):
@@ -46,7 +46,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline-reviews", required=True, help="BF16 EvalScope HumanEval review JSONL")
     parser.add_argument("--quant-reviews", required=True, help="Quantized model EvalScope HumanEval review JSONL")
+    parser.add_argument("--mode", choices=MAX_DROP_PP_BY_MODE, default="standard",
+                        help="HumanEval acceptance mode: standard (1 pp) or extreme (2 pp)")
     args = parser.parse_args()
+    max_drop_pp = MAX_DROP_PP_BY_MODE[args.mode]
     try:
         baseline, baseline_problems = load_reviews(args.baseline_reviews)
         quantized, quantized_problems = load_reviews(args.quant_reviews)
@@ -60,7 +63,7 @@ def main():
     baseline_passed = sum(baseline.values())
     quant_passed = sum(quantized.values())
     delta = quant_passed - baseline_passed
-    precision_ok = -delta * 100 <= MAX_DROP_PP * total
+    precision_ok = -delta * 100 <= max_drop_pp * total
     print(json.dumps({
         "total": total,
         "baseline_passed": baseline_passed,
@@ -69,7 +72,8 @@ def main():
         "quant_pass_at_1": quant_passed / total,
         "delta_percentage_points": 100 * delta / total,
         "drop_percentage_points": 100 * max(0, -delta) / total,
-        "max_drop_percentage_points": MAX_DROP_PP,
+        "mode": args.mode,
+        "max_drop_percentage_points": max_drop_pp,
         "precision_ok": precision_ok,
     }, indent=2))
     return 0 if precision_ok else 1

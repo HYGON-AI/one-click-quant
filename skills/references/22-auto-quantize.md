@@ -15,6 +15,8 @@
 | 是否量化 | 否（假量化评分） | 否；部分模式要**已有**量化产物 |
 | 典型下游 | 读 plan → 制定混合 W4/W8 方案 → 再跑 GPTQ/RTN/examples | 改 ignore 后重跑 PTQ |
 
+极致 MoE 路由专家的固定全 W4A8 首轮及精度回退条件见 §9，以下混合搜索示例用于已进入混搜的任务。
+
 **选用 AutoQuantize 当**：要做 **混合 W4A8（或 W4/W8 分配）**、希望机器给出按组位宽，而不是手猜 ignore。  
 **选用 `--analysis` 当**：量化已跑完、掉点排查、要找该忽略哪几层。
 
@@ -215,7 +217,7 @@ python3 ./skills/scripts/plan_to_scheme.py \
    - **仅路由专家 W4A8**：多数 INT4 落在 experts、其余应保持浮点 → `--quantize_only_experts` + pack A8（见 `13` §3.1）
    - **混合 W4A8**：INT4 + INT8 并存 → `--force_int8` + pack A8
    - **examples 离线脚本**：按该目录 README / 单脚本参数写入 `mixed_precision`（或等价分组），一次跑完
-4. 跑量化 → `check_artifact` → 按 `04` 做 HumanEval。pass@1 掉点 **≤ 1 个百分点**才达标，超线按 `00` F / `05` 升级
+4. 跑量化 → `check_artifact` → 按 `04` §3.2 的对应模式做 HumanEval 并判定是否达标，超线按 `00` F / `05` 升级
 5. 例外层过多或 unmapped 偏大：加大校准 / 调 `effective-bits` 重跑 AutoQuantize，或手工覆盖例外层后再量化
 
 ---
@@ -237,75 +239,6 @@ python3 ./skills/scripts/plan_to_scheme.py \
 - 不得伪造 plan 或跳过 `coverage` 审查直接开向量化  
 - 不得声称 AutoQuantize「已完成量化」——量化交付须通过产物校验和 `04` §3.2 精度验收
 
-## 9. 极致量化（逐通道 W4A8/W8A8）
+## 9. 极致量化入口
 
-1. **锁定搜索空间。** 用户只说「极致量化」时，使用逐输出通道 INT4/INT8 权重和动态逐 token INT8 激活，默认优先实际权重字节最少。用户明确指定全 W4A8 时沿用固定配方。锁定模型、源配置保护项、算法、目标推理版本与 TP、校准集、KL 留出轨迹及候选数和机时预算。未指定候选预算时，先测一个可执行的历史参考，最多再构建三个不同方案。
-2. **盘点历史配方。** 对参考产物用 `report_quant_coverage.py --src "$SOURCE_MODEL" --artifact "$REFERENCE" --detail "$WORK/coverage.json"`。从明细选取 still_float、ignore、only_in、other 中的矩阵，按源参数量排序。对照模型 forward、checkpoint 索引和服务加载器，记录物理权重 → 运行时模块 → 融合/TP 后算子、共享或绑定关系、现有位宽、允许位宽和验证方式。共享参数只计一次。没有历史产物时先做源/源盘点，结合配方建立真实参考产物后复核。逐项区分用户硬保护、工具未支持和可验证的历史排除。源配置的 ignore 优先于 AutoQuantize include。拟扩展只在隔离 adapter/任务配方内具名开放授权候选，验证其余保护不变。自定义 ParallelHead、函数式投影、融合专家可需 adapter；embedding 查表单列。
-3. **适配并生成原生计划。** 固定包含 `utils/auto_quantize/__main__.py` 的执行版本及兼容的 ModelOpt，优先查已绑定的 one-click-quant；缺入口时核验其 `moe-quant-v2` 分支或可用的等价提交。将经验证的提交记为 `QUANT_COMMIT`，需要适配时用 `git -C "$QUANT_ROOT" worktree add --detach "$WORK/quant-search" "$QUANT_COMMIT"` 创建独立工作树。按 §4 主动补齐加载和分析能力，验证通过后按 §3 运行。记录实际分析与打包版本。默认首轮平均位宽上限 4.2，用户给出上限时以该上限为准。若默认 4.2 低于锁定为 W8 的搜索组所决定的可行下界，先核对分组和覆盖，再在默认搜索预算内试可行上限，记录原因。精度退化时可试 4.5、5.0 等更宽松的预算，指标稳定时可试更低的可行预算，始终遵守用户明示上限。不同预算生成相同位宽表时复用产物。未覆盖的专家先补校准覆盖，仍不足则沿用已验证位宽并注明。
-有目标海光环境和代表负载时，在构建候选前按 §10 复用实测热点和原生计划生成性能候选。
-
-4. **按完整模块表构建。** 在分析环境先用 `utils.auto_quantize.api.load_plan(path)` 校验成本、分组、形状元数据，按 §6 核对模型身份。极致模式运行下方转换，执行依据为 `module_bits`。输出只含明确命名的 W4/W8 目标和实际激活配置，保留同角色中的逐层例外。通用 Linear 且名称一致时，将该 JSON 作为 `GPTQModifier(config_groups=groups, ignore=protected)` 的 config_groups 输入既有 oneshot 校准与打包链。特殊 MoE/TP 路径按实际物理权重别名翻译到 examples 或 MoE-Quant，映射表逐项对账。无法表达某组时在任务 checkout 扩展 packer 或保留参考方案并注明。每个目标必须恰好命中，核对 pack 后位宽、scale、保护层及真实运行时分发。可用下方 `--verify-plan` 对账搜索范围内的落盘位宽，非零退出时定位缺失或冲突。名称不一致时按已核实映射传 `--module-map`，JSON 值是实际张量的规范化键列表（例如 `{"lm_head":["head.weight"]}`）。源精度、布局或别名使脚本无法推断时，用后端 packer、原始形状和 scale 取证，仍无法证明则保留待验证状态。该对账只验证存储，A8 分发另行取证。角色级多数票与 Top-10 摘要只用于解释。
-5. **增加历史未覆盖角色。** 先验证真实形状的加载、scale 切分、动态 A8 和目标 DCU 内核。以同一参考逐次只变一个角色，预算允许再测组合。以 DeepSeek-V4.1-Flash 为例，先核实现有 shared experts 的 gate/up 和 down 是否已执行 W8A8；分别尝试主模型 `head.weight → lm_head` 和草稿 `mtp.*.markov_head.head.weight`，后者与 `markov_head.embed` 查表分别盘点。新增头用 W8A8 起步。草稿实验启用 DSpark，固定负载和草稿长度，对照接受率、每次验证平均接受长度及吞吐；未触发路径列为待适配。独立候选通过后，组合也须重新取证。
-6. **筛选与停止。** 按 `04` §3.4 用同一 BF16 缓存给参考和每个真实候选打 KL 分。优先对核验了目标内核、KL 与目标成本构成非劣解的产物做长生成和最终 HumanEval。最小字节目标用实际所有权重分片字节（含 scale、padding、浮点保留项）；速度目标用相同负载的无 Prof 吞吐/时延。按目标优先验收，在已测且达标的候选中选择；首选失败时，在剩余预算内按客户目标重看其余已打包候选，包括 KL 较差但可能通过任务验收的方案。预算不足时将未测者列为未验收。所有实验共用预算。没有达标新候选时，可交付已通过相同验收且满足客户约束的历史参考，说明此次未取得改进；否则报告未达标或待验证。
-
-```bash
-python3 "$QUANT_SKILL/scripts/plan_to_scheme.py" --exact-targets \
-  --plan "$WORK/autoquantize_plan.json" --out "$WORK/exact_groups.json"
-# 使用 exact_groups 完成真实打包后
-python3 "$QUANT_SKILL/scripts/report_quant_coverage.py" --src "$SOURCE_MODEL" \
-  --artifact "$CANDIDATE" --verify-plan "$WORK/autoquantize_plan.json"
-```
-
-## 10. 用海光 GEMM 实测细化原生 ILP
-
-AutoQuantize 已调用 ModelOpt 的全局 ILP。在 `moe-quant-v2` 的 `utils/auto_quantize/api.py` 和 `ep.py` 中，每组候选提供梯度扰动分数，成本为 `weight_elements × bits / 16`。EP 先汇总各 rank，再求一次全局解。保留此结果为参考方案。普通 W4A8 或只需按平均位宽分配的任务直接用原生入口。极致模式有实际海光环境和负载时，由 Agent 完成下面的取数和比较。缺测时记录覆盖范围，继续用原生计划做可执行的工作。
-
-原生 ILP 在大小预算内尽量降低敏感度代理。速度目标另外根据实际形状与位宽测量，因为 W4 内核的拆包、布局转换和融合方式会改变耗时，同一层在 prefill 与 decode 下也可有不同结果。如果 W8 实测更快，且改用 W8 后仍符合位宽及敏感度约束，速度求解可选 W8。两份计划可能相同，此时复用同一产物。
-
-**取热点与调用次数。** 按 [04 §3.1.1](04-verify-eval.md#311-服务适配与冒烟) 确认目标服务。在相同模型、并行配置和固定业务负载上用目标引擎的 PyTorch Profiler 预热后采集，导出单 rank Chrome Trace。分别采 prefill 和 decode 窗口，或依据原始时间戳给出各窗口边界。已有符合求解器契约的 profile 时可以直接导入。
-
-```bash
-python3 "$QUANT_SKILL/scripts/profile_kernel_trace.py" --trace "$WORK/prefill-rank0.json.gz" \
-  --rank 0 --out "$WORK/prefill-profile.json"
-```
-
-还未采集时可传 `--capture "$WORK/trace-command.json"`。命令对象格式见 [04 §3.1.1](04-verify-eval.md#311-服务适配与冒烟)，由 Agent 按实际引擎填写，执行预热、开启 Profiler、发送固定负载、停止 Profiler 并生成 `--trace` 指向的文件。也可将采集命令放进临时服务的 `run`。`--start-us` 和 `--end-us` 可截取 trace 内的观测窗口。输出记录原始 trace 指纹、rank、设备内核调用次数、截断次数和 `device_us`（设备事件耗时之和，可能含并行重叠）。原始导入按设备和内核名聚合，`attribution_status` 为 `unlinked`，需要 runtime hook 或调用链证据才能用于后续求解。
-
-先测累计设备耗时高或逻辑 FLOPs 高的投影。用实际调用链将 key 映射到 AutoQuantize 的完整 group 名。M/N/K 取 TP 后本 rank 的实际形状，MoE 取路由命中的专家和实际 token 数。各 phase 取代表性 rank，prefill/decode 按业务频率加权。对每次物理调用列出内部所有 GEMM 的 [M,N,K]（batch/grouped 按实际矩阵计），逻辑 FLOPs 为 `calls × Σ2MNK`。同一融合调用需要共同定宽的组放进一个 bundle。单 key 聚合了不同层时，有归因证据才可按调用数拆分。无法归因的组保留在原计划。
-
-**在目标设备跑算子。** 按相同本地 shape、stride、并行方式、输入/输出 dtype、路由分布、epilogue 比较原精度、逐通道 W4A8/W8A8。包括运行时动态 A8、scale 和必要的在线变换。预先完成离线权重打包；先核实算子数值及实际分发。优先运行绑定的 LightOp / hipBLASLt / rocBLAS 或引擎已有 benchmark。需调用引擎层时，Agent 在任务 checkout 为其已有推理入口写薄适配器，在目标容器中运行以下命令。客户只需给模型、目标环境和业务负载。适配器由实际模型/后端决定。
-
-```bash
-PYTHONPATH="$WORK${PYTHONPATH:+:$PYTHONPATH}" python3 "$QUANT_SKILL/scripts/bench_gemm_paths.py" --case "$WORK/case.json" \
-  --adapter task_bench:prepare --out "$WORK/case-timing.json"
-```
-
-`task_bench:prepare(case, precision)` 放在 `$WORK/task_bench.py` 中。工厂加载/准备一次权重、输入及路由，返回零参数函数，一次调用对应一整个已映射算子。CUDA API 在 DTK PyTorch 上使用；函数在当前设备和 stream 完成工作，辅助 stream 须先 join。本入口测单 rank 本地算子；跨 rank 同步/通信留给服务实测。case 的 hardware 字段使用 `torch.cuda.get_device_name()` 实际返回值。case JSON 提供 `target`（下例五项）、`layout_id`（含权重/激活格式、stride、融合及路由标识）、`gemms` 及 `expected_kernels`。后者按 `original`、`4`、`8` 列出从实际引擎确认的特异内核正则，第一条匹配实际 GEMM 主内核，其余覆盖独立 A8 或必要的融合内核。核名无法分辨精度时，须进一步取证，本入口只对分发可区分的路径做性能求解。缺乏支持的位宽省略。脚本先预热，单独检查 profiler 分发，再在关闭 profiler 的情况下用设备事件重复计时。已有 benchmark 可直接转换为相同 JSON 契约，保留原始日志引用：`target, layout_id, gemms, measurements`，同时存实际设备名 `device`。每条 measurement 含捕获的内核列表 `kernel`、其中的 GEMM 主内核列表 `compute_kernels` 和重复测量的 `samples_us`。
-
-**把读到的证据交给整数规划。** 下例是 `measurements.json` 的字段示意。路径相对于该文件，哈希来自对应文件的原始字节，window 指向归一化后的 profile 输出。一个 window 只选一个代表 rank，可为另一 phase 添加独立 window。`weight` 表示每个业务周期内该观测窗口的重复次数。使用相同样本权重，使不同长度窗口可比。
-
-```json
-{
-  "plan_sha256": "<原生计划 SHA256>",
-  "target": {"hardware":"<卡型>", "engine":"<引擎及提交>", "driver":"<DTK及驱动>", "tp":4, "workload":"<固定负载指纹>"},
-  "windows": {"prefill":{"profile":"prefill-profile.json","sha256":"<profile SHA256>","rank":0,"weight":1}},
-  "bundles": [{"groups":["<plan.groups 的实际键>"],"cases":[
-    {"window":"prefill","key":"<operators[].key>","layout_id":"<同 bench>",
-     "physical_callsite":"<组/phase/形状桶>", "mapping_log":"anchors.json", "mapping_sha256":"<映射文件 SHA256>",
-     "gemms":[[128,4096,2048]],"bench":"case-timing.json","sha256":"<bench SHA256>"}
-  ]}]
-}
-```
-
-```bash
-python3 "$QUANT_SKILL/scripts/solve_gemm_bits.py" --plan "$WORK/autoquantize_plan.json" \
-  --measurements "$WORK/measurements.json" --objective latency --out "$WORK/gemm-plan.json"
-python3 "$QUANT_SKILL/scripts/plan_to_scheme.py" --exact-targets \
-  --plan "$WORK/gemm-plan.json" --out "$WORK/gemm-groups.json"
-```
-
-`anchors.json` 由 Agent 对照 trace 关联 ID、框架 callsite 和运行时层名生成。以唯一 physical_callsite 为键，每项包含 `profile_sha256, rank, anchor_key, groups, calls, events_per_call, evidence`。选每次逻辑调用恰好出现一次的 GEMM 主事件作锚，`events_per_call=1`，`calls` 是已核实的物理调用数。分阶段/形状分别建桶，不再把同次动态 A8 等辅助事件算作另一整条路径。evidence 写关联材料位置。Prof 缺少 matched 标记时，只有独立运行时 hook 或调用计数证据完成了对应才填 `independent_mapping: true`，无法验证的留在原生方案。
-
-求解器在 CPU 使用 SciPy 的 `optimize.milp`。每个 bundle 一个二元变量（0=W4A8，1=W8A8）。只允许在所有已列负载下实测有实现、且所有融合组均支持的位宽；原精度作耗时对照，保护层保持源精度。未纳入本轮实测的组沿用原生分配，校准不确定组锁住原分配。保持原平均位宽预算，默认全模型搜索组的加和敏感度上限取原生分配的实际分数。同一份校准允许用 `--max-proxy` 调整代理预算生成另一候选，记录该取舍，最终精度门槛不变。
-
-目标 `latency` 最小化 `Σ(业务权重 × 实测调用数 × 该位宽的中位耗时)`。时间相同时优先把逻辑 FLOPs 更多的调用放在低位宽。客户优先体积时用 `size` 先最小化搜索权重载荷，再按实测时间和 FLOPs 打破平局。FLOPs 指导选测与同分取舍；时间项已经包含 M/N/K 的影响，不再乘一次 FLOPs。报告列原精度和所选位宽的加权算子耗时、覆盖组、逻辑 FLOPs、代理预算与实际值、计划指纹。保护层与未测组不计入算子耗时估算。若与原生方案相同则复用其产物；无可行解时列冲突约束。新分配仍须按 §9 打包对账、目标后端 KL/长生成、HumanEval 验收。性能目标用原精度、原生计划与新候选的同负载无 Prof 服务 benchmark 核对吞吐、TTFT、TPOT。
+新模型和已有参考统一调用 [utils/Loop_Optimization](../../utils/Loop_Optimization/README.md)。规格、热点采集和计时格式见[极致量化接入说明](23-checkpoint-search.md)。

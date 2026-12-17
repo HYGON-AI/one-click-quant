@@ -892,7 +892,7 @@ def render_markdown(p, cands, min_score, top):
     lines.append("")
     lines.append(
         "> 匹配度 = 工程可行性分数（0–100），**不是**精度预测。"
-        "交付须通过 `04` §3.2 的 HumanEval 验收（pass@1 掉点 ≤ 1 个百分点）。客户确认前不得开跑。"
+        "交付须通过 `04` §3.2 的 HumanEval 验收（普通量化 1 个百分点、极致量化 2 个百分点）。客户确认前不得开跑。"
     )
     lines.append("")
     lines.append(

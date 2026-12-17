@@ -37,7 +37,8 @@
 | 文档 | 何时读 |
 |------|--------|
 | [20-analysis.md](references/20-analysis.md) | `main.py --analysis` 敏感层诊断 |
-| [22-auto-quantize.md](references/22-auto-quantize.md) | AutoQuantize、Trace、GEMM 实测位宽计划 |
+| [22-auto-quantize.md](references/22-auto-quantize.md) | 普通 AutoQuantize 和历史位宽计划 |
+| [Loop_Optimization](../utils/Loop_Optimization/README.md) | 极致 W4A8，目标设备计时、Aumann–Shapley 或梯度评分、整数规划、组合验收与回退 |
 | [experiences.md](references/experiences.md) | 易误读边界（不重复正文流程） |
 
 ## 脚本
@@ -45,11 +46,13 @@
 | 脚本 | 用途 |
 |------|------|
 | [scripts/quant_agent.py](scripts/quant_agent.py) | 校验或启动任务服务，运行单项配方迭代与同口径 KL 选优 |
+| [scripts/shortlist_hotspots.py](scripts/shortlist_hotspots.py) | 合并体积、GEMM 热点榜，按目标收益和预算选主模型实验；输出体积/耗时占比与影子价格表 |
+| [scripts/weight_inventory.py](scripts/weight_inventory.py) | 读取 checkpoint 实际张量字节，按角色给出体积占比 |
 | [scripts/profile_kernel_trace.py](scripts/profile_kernel_trace.py) | 采集或导入单 rank PyTorch Chrome Trace，供 GEMM 位宽求解使用 |
 | [scripts/check_recipe.py](scripts/check_recipe.py) | 校验 preprocess recipe |
 | [scripts/check_artifact.py](scripts/check_artifact.py) | 校验量化产物契约 |
 | [scripts/report_quant_coverage.py](scripts/report_quant_coverage.py) | 比较源权重与产物，默认按角色汇总，支持导出逐权重明细（`04` §2.1） |
-| [scripts/report_humaneval_delta.py](scripts/report_humaneval_delta.py) | 读取 EvalScope 的全量 HumanEval reviews，汇总 pass@1 掉点并判定是否达标 |
+| [scripts/report_humaneval_delta.py](scripts/report_humaneval_delta.py) | 读取 EvalScope 的全量 HumanEval reviews，按绝对百分点判定 pass@1 掉点，默认普通量化 1 个百分点，极致量化使用 `--mode extreme`（2 个百分点） |
 | [scripts/report_ppl_delta.py](scripts/report_ppl_delta.py) | 根据两侧 PPL 输出 ΔPPL 和 ΔNLL 诊断值 |
 | [scripts/plan_to_scheme.py](scripts/plan_to_scheme.py) | AutoQuantize plan → `autoquantize_scheme.json`（见 `22` §6） |
 | [scripts/score_quant_methods.py](scripts/score_quant_methods.py) | 读 `score_rubric.yaml` 计算匹配度，输出优劣表 |
