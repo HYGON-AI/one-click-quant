@@ -52,6 +52,10 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="YAML recipe (same file the two-stage preprocess path uses)",
     )
+    p.add_argument(
+        "--act-stats", default=None,
+        help="optional torch.save activation cache for Flex use_calib_acts recipes",
+    )
     p.add_argument("--dtype", default="bfloat16", help="compute/materialisation dtype")
     p.add_argument(
         "--device",

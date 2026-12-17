@@ -117,8 +117,13 @@ def is_global_rank0() -> bool:
     return True
 
 
-def assert_save_dir_policy(save_dir: str, *, overwrite: bool) -> None:
+def assert_save_dir_policy(save_dir: str, *, model_dir: str, overwrite: bool) -> None:
     p = Path(save_dir)
+    source, output = Path(model_dir).resolve(), p.resolve()
+    if output == source or output in source.parents or source in output.parents:
+        raise ValueError(f"--save-dir must not overlap --model: {output} and {source}")
+    if overwrite and (p.is_symlink() or output == Path.cwd() or output in Path.cwd().parents):
+        raise ValueError(f"Refusing to clear a symlink, working directory or its ancestor: {p}")
     if not p.exists():
         return
     if not p.is_dir():
@@ -139,11 +144,11 @@ def clear_save_dir(save_dir: str) -> None:
     p.mkdir(parents=True, exist_ok=True)
 
 
-def prepare_save_dir(save_dir: str, *, overwrite: bool) -> None:
+def prepare_save_dir(save_dir: str, *, model_dir: str, overwrite: bool) -> None:
     """Create/clear ``save_dir`` on rank0 only; barrier afterwards when EP>1."""
-    assert_save_dir_policy(save_dir, overwrite=overwrite)
     if not is_global_rank0():
         return
+    assert_save_dir_policy(save_dir, model_dir=model_dir, overwrite=overwrite)
     if overwrite:
         clear_save_dir(save_dir)
     else:

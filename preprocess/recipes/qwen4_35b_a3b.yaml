@@ -1,36 +1,39 @@
-# Qwen4-35B-A3B (qwen4_moe) preprocess recipe
+# Qwen4-35B-A3B default fused_RTN / preprocess recipe.
 #
+# Default intent:
+# - Qwen4-MoE always quantizes PLE projections + MTP fc / o_proj (adapter default)
+# - Apply every preprocess transform that is usable on Qwen4
+#   (Flex AWQ SSZ + Flex Smooth on MTP pre_fc norms)
+# - QuaRot stays OFF: hyper-connection residual does not commute with Hadamard
+#
+# Shared by W8A8 CT / W8A8 slimquant scripts (INT8 Flex grid matches final RTN).
+# FP8 packs use qwen4_35b_a3b_fp8.yaml instead (empty transforms).
 # Adapter: preprocess/adapters/qwen3_8_flash_next.py
-# (reused: qwen4_moe shares fused-expert / PLE / MTP layout with qwen4_exp)
-# Checkpoint is already BF16 — no MXFP4 unpack.
-#
-# QuaRot rotation is OFF: residual is hyper-connection 4×H with unfused Gemma
-# hc_norm; Hadamard does not commute with diagonal (1+γ). Adapter returns
-# empty rotate pairs (整段不转). fuse_ln still only folds
-# mtp.pre_fc_norm_embedding → fc_embedding when quarot is listed with fuse_ln.
-#
-# Flex AWQ covers shared_expert (2D) and fused experts (up = second half of gate_up).
-# Flex Smooth on layer hc_norm is OFF for A/B (elementwise mix + prior dump
-# collapse). MTP pre_fc norms remain as optional Smooth seeds.
+# (qwen4_moe shares fused-expert / PLE / MTP layout with qwen4_exp)
 
 adapter: qwen3_8_flash_next
 
 unpack_mxfp4: false
 
 transforms:
-  # quarot omitted: empty rotate pairs; keep out of default path for clarity
   - flex_awq_ssz
   - flex_smooth_quant
 
-# Kept for optional `--transforms quarot,...` (fuse_ln only; no weight rotate).
+fused:
+  flex_on_globals: true
+
+# Optional override via CLI: `--transforms quarot,...` (fuse_ln only; no weight rotate).
 quarot:
   block_size: 32
   seed: 1234
   fuse_ln: true
 
 flex_awq_ssz:
+  weight_bits: 8
   search_step: 0.1
-  ssz_step: 10
+  # Match final INT8 RTN absmax grid (no clip search).
+  ssz_step: 1
+  # Weight-only proxy by default; set use_calib_acts + --act-stats for real acts.
   use_calib_acts: false
   include:
     - model.language_model.layers.*.mlp.shared_expert.up_proj

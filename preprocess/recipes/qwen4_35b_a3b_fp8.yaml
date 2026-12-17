@@ -1,0 +1,20 @@
+# Qwen4-35B-A3B fused_RTN recipe for FP8 E4M3 packs.
+#
+# Flex AWQ / Smooth stay OFF: flex_awq_ssz only fake-quants INT4/INT8 grids, so
+# searching alphas for FP8 with an INT8 objective would mismatch the final
+# E4M3 RTN. Pure channel-wise FP8 RTN is the conservative default.
+#
+# Module coverage (PLE key/value + MTP fc/o_proj) still comes from the
+# Qwen4-MoE adapter default, not from this recipe.
+#
+# Use with:
+#   --bits 8 --activation-bits 8 --weight-dtype fp8 --pack-format compressed-tensors
+
+adapter: qwen3_8_flash_next
+
+unpack_mxfp4: false
+
+transforms: []
+
+fused:
+  flex_on_globals: false

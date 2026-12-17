@@ -33,9 +33,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
-# Leaves SlimQuant can wrap (kept in sync with the reference RTN packer /
-# ``bash_scripts/run-kimi-k31-pro-w4a8-rtn.sh``). ``lm_head`` is intentionally
-# absent: the output head always stays BF16.
+# Leaves SlimQuant can wrap. The output head (lm_head) always stays BF16.
 QUANTIZABLE_LEAVES: Set[str] = {
     "q_proj",
     "k_proj",
@@ -63,30 +61,27 @@ QUANTIZABLE_LEAVES: Set[str] = {
     "mlp_res_proj",
     "self_attention_res_proj",
     "output_attn_res_proj",
-    # Qwen3.8-Flash-Next fused routed experts (bare, no ``.weight`` suffix).
+    # Fused MoE and hybrid-attention projection leaves.
     "gate_up_proj",
     "z_proj",
     "in_proj_qkv",
     "in_proj_z",
 }
 
-#: Leaves that are plain embeddings stored as ``...weight`` (``shard_7`` etc.).
-QUANTIZABLE_LEAF_PATTERNS: Tuple[re.Pattern, ...] = (
-    # PLE n-gram embedding shards (``ngram_embedding.shard_<i>.weight``).
-    re.compile(r"^shard_\d+$"),
-)
-
 # Linear leaves that are *known* to be weights but are never wrapped by the
 # running kernel (kept BF16, never reported as a missing target).
 NEVER_QUANTIZE_LEAVES: Set[str] = {"lm_head"}
 
 
-def is_quantizable_leaf(leaf: str, leaves: Optional[Set[str]] = None) -> bool:
+def is_quantizable_leaf(
+    leaf: str, leaves: Optional[Set[str]] = None,
+    leaf_patterns: Sequence[re.Pattern] = (),
+) -> bool:
     if leaf in NEVER_QUANTIZE_LEAVES:
         return False
     if leaf in set(leaves or QUANTIZABLE_LEAVES):
         return True
-    return any(p.match(leaf) for p in QUANTIZABLE_LEAF_PATTERNS)
+    return any(p.match(leaf) for p in leaf_patterns)
 
 
 @dataclass(frozen=True)
@@ -154,6 +149,7 @@ def module_refs_from_keys(
     keys: Iterable[str],
     *,
     leaves: Optional[Set[str]] = None,
+    leaf_patterns: Sequence[re.Pattern] = (),
 ) -> List[ModuleRef]:
     """Resolve checkpoint keys into quantisable module references.
 
@@ -167,11 +163,11 @@ def module_refs_from_keys(
     for key in keys:
         if key.endswith(".weight"):
             leaf = key[: -len(".weight")].rsplit(".", 1)[-1]
-            if is_quantizable_leaf(leaf, leaf_set):
+            if is_quantizable_leaf(leaf, leaf_set, leaf_patterns):
                 out.append(ModuleRef(key[: -len(".weight")], key, False))
             continue
         leaf = key.rsplit(".", 1)[-1]
-        if not is_quantizable_leaf(leaf, leaf_set):
+        if not is_quantizable_leaf(leaf, leaf_set, leaf_patterns):
             continue
         # Never treat ``foo.bias`` / ``foo.weight_scale`` style keys as weights.
         if leaf.endswith((".bias", "_scale", ".scale")):
@@ -215,6 +211,7 @@ def build_quant_plan(
     leaves: Set[str] | None = None,
     reconcile_ignore: bool = True,
     weight_dtype: str = "int8",
+    leaf_patterns: Sequence[re.Pattern] = (),
 ) -> QuantPlan:
     """Classify every Linear module into INT4 / INT8 / FP8 / BF16."""
     leaves = set(leaves or QUANTIZABLE_LEAVES)
@@ -248,7 +245,7 @@ def build_quant_plan(
     for module in sorted(refs):
         ref = refs[module]
         leaf = module.rsplit(".", 1)[-1]
-        if not is_quantizable_leaf(leaf, leaves):
+        if not is_quantizable_leaf(leaf, leaves, leaf_patterns):
             continue
         if mq_adapter.match_ignore(module, ignore_rules):
             bf16_linear.append(module)

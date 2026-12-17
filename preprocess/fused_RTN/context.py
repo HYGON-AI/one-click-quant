@@ -76,6 +76,7 @@ def make_fused_ctx(
     naming: Optional[LayerNaming] = None,
     owned_layers: Optional[Set[int]] = None,
     globals_bucket: bool = False,
+    act_stats: Optional[Dict[str, torch.Tensor]] = None,
 ) -> FusedPreprocessContext:
     start, end = expert_range
     if not isinstance(device, torch.device):
@@ -86,7 +87,7 @@ def make_fused_ctx(
         recipe=recipe,
         device=device,
         adapter=pp_adapter,
-        act_stats={},
+        act_stats=act_stats if act_stats is not None else {},
         extras={},
         layer_ids=layer_ids,
         rank=rank,

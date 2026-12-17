@@ -1,14 +1,17 @@
-"""Ad-hoc: compare the fused_RTN Qwen3.8 plan with the reference W4A8 pack."""
-import json
+"""Compare the fused_RTN Qwen3.8 plan with a reference SlimQuant W4A8 pack."""
 
-from transformers import AutoConfig
+import argparse
+import json
+from pathlib import Path
+import sys
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from preprocess.fused_RTN import layer_io, targets
-from preprocess.fused_RTN.model_adapters import resolve_checkpoint_adapter
+from preprocess.fused_RTN.models import get_fused_policy, load_checkpoint_config, resolve_checkpoint_adapter
+from preprocess.fused_RTN.models.qwen_flash_next import _glob_matches
 from preprocess.fused_RTN.source import SafetensorsSource
-
-MODEL = "/public/opendas/DL_DATA/llm-models/Qwen3.8-Flash-Next"
-REF = "/public/opendas/DL_DATA/llm-models/Qwen3.8-Flash-Next-Mixed-w4a8"
 
 FORCE_INT8 = [
     r"re:.*self_attn\.(?:q_proj|k_proj|v_proj)$",
@@ -17,35 +20,48 @@ FORCE_INT8 = [
     r"re:.*ngram_embedding\.shard_\d+$",
 ]
 
-cfg = AutoConfig.from_pretrained(MODEL, trust_remote_code=True)
-adapter = resolve_checkpoint_adapter(cfg, model_dir=MODEL)
-weight_map = SafetensorsSource(MODEL).load_index()
-all_keys = layer_io.logical_source_keys(weight_map)
-refs = targets.module_refs_from_keys(all_keys)
-plan = targets.build_quant_plan(
-    refs, mq_adapter=adapter, user_ignore=None, force_int8=FORCE_INT8, activation_bits=8
-)
 
-ref_wm = json.load(open(REF + "/model.safetensors.index.json"))["weight_map"]
-ref_mods = {k[: -len(".weight_scale")] for k in ref_wm if k.endswith(".weight_scale")}
-ref_cfg = json.load(open(REF + "/config.json"))["compression_config"]
-mp = ref_cfg["mixed_precision"]
-ref_w4 = set(mp["experts"]["modules"])
-ref_w8 = set(mp["w8a8_include"]["modules"])
-ref_ngram = set(mp["ngram_embedding"]["modules"])
+def check_plan(model: Path, ref: Path) -> bool:
+    adapter = resolve_checkpoint_adapter(load_checkpoint_config(model), model_dir=str(model))
+    policy = get_fused_policy(adapter)
+    leaves = targets.QUANTIZABLE_LEAVES | set(policy.additional_quantizable_leaves)
+    patterns = policy.additional_quantizable_leaf_patterns
+    keys = layer_io.logical_source_keys(SafetensorsSource(model).load_index())
+    refs = targets.module_refs_from_keys(keys, leaves=leaves, leaf_patterns=patterns)
+    plan = targets.build_quant_plan(
+        refs, mq_adapter=adapter, user_ignore=None, force_int8=FORCE_INT8,
+        activation_bits=8, leaves=leaves, leaf_patterns=patterns,
+    )
 
-got = set(plan.bits)
-print(f"plan={len(got)} ref={len(ref_mods)}")
-print("missing_in_plan:", len(ref_mods - got), sorted(ref_mods - got)[:3])
-print("extra_in_plan:", len(got - ref_mods), sorted(got - ref_mods)[:3])
+    ref_keys = SafetensorsSource(ref).load_index()
+    ref_modules = {k.removesuffix(".weight_scale") for k in ref_keys if k.endswith(".weight_scale")}
+    config = json.loads((ref / "config.json").read_text(encoding="utf-8"))["compression_config"]
+    mixed = config["mixed_precision"]
+    got = set(plan.bits)
+    print(f"plan={len(got)} ref={len(ref_modules)}")
+    print("missing_in_plan:", len(ref_modules - got), sorted(ref_modules - got)[:3])
+    print("extra_in_plan:", len(got - ref_modules), sorted(got - ref_modules)[:3])
 
-from preprocess.fused_RTN import model_adapters as ma
+    ok = got == ref_modules and config["quant_method"] == "slimquant_w4a8"
+    for bits, groups in ((4, ("experts",)), (8, ("w8a8_include", "ngram_embedding"))):
+        patterns = [pattern for group in groups for pattern in mixed[group]["modules"]]
+        expected = {m for m in ref_modules if any(_glob_matches(p, m) for p in patterns)}
+        actual = {m for m, width in plan.bits.items() if width == bits}
+        match = actual == expected and all(mixed[group]["weight_bits"] == bits for group in groups)
+        print(f"int{bits} exact:", match, len(actual), len(expected))
+        ok = ok and match
+    print("ignore identical:", plan.ignore == config["ignore"])
+    print("round_scale_bf16:", adapter.round_scale_bf16)
+    return ok and plan.ignore == config["ignore"]
 
-w4 = {m for m, b in plan.bits.items() if b == 4}
-w8 = {m for m, b in plan.bits.items() if b == 8}
-ref_w4_exp = {m for m in ref_mods if any(ma._glob_matches(g, m) for g in ref_w4)}
-ref_w8_exp = {m for m in ref_mods if any(ma._glob_matches(g, m) for g in ref_w8 | ref_ngram)}
-print("int4 exact:", w4 == ref_w4_exp, len(w4), len(ref_w4_exp))
-print("int8 exact:", w8 == ref_w8_exp, len(w8), len(ref_w8_exp))
-print("ignore identical:", plan.ignore == ref_cfg["ignore"])
-print("round_scale_bf16:", adapter.round_scale_bf16)
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, required=True, help="Original Qwen3.8 checkpoint")
+    parser.add_argument("--ref", type=Path, required=True, help="Reference SlimQuant W4A8 checkpoint")
+    args = parser.parse_args()
+    return 0 if check_plan(args.model, args.ref) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

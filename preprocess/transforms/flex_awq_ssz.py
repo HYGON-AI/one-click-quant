@@ -8,6 +8,7 @@ import numpy as np
 import torch
 from loguru import logger
 
+from preprocess.fused_RTN.rtn import rtn_channelwise
 from preprocess.io import WeightStore
 from preprocess.transforms.absorb import (
     absorb_fused_gate_up_down,
@@ -24,8 +25,16 @@ from preprocess.transforms.flex_smooth import _quant_int8_sym
 
 
 @torch.no_grad()
-def fake_quant_weight_ssz(weight: torch.Tensor, step: int = 10) -> torch.Tensor:
-    """Lightweight SSZ-like per-channel symmetric INT4 fake-quant for search."""
+def fake_quant_weight_ssz(
+    weight: torch.Tensor, step: int = 10, *, bits: int = 4
+) -> torch.Tensor:
+    """SSZ-like per-channel symmetric fake-quant; step=1 uses the RTN absmax grid."""
+    if bits not in (4, 8) or step < 1:
+        raise ValueError("Flex AWQ requires weight_bits 4 or 8 and ssz_step >= 1")
+    if step == 1:
+        # Match the FP32 RTN scale and division order even at half-way ties.
+        codes, scale = rtn_channelwise(weight, bits, round_scale_bf16=False)
+        return codes.float() * scale
     w = weight.float()
     absmax = w.abs().amax(dim=1, keepdim=True).clamp(min=1e-8)
     best = w
@@ -33,7 +42,7 @@ def fake_quant_weight_ssz(weight: torch.Tensor, step: int = 10) -> torch.Tensor:
     for i in range(step):
         ratio = 0.5 + 0.5 * (i + 1) / step
         clip = absmax * ratio
-        qmax = 7.0
+        qmax = float(2 ** (bits - 1) - 1)
         q = torch.round((w / clip).clamp(-1, 1) * qmax).clamp(-qmax, qmax)
         rec = q / qmax * clip
         mse = (rec - w).pow(2).mean().item()
@@ -49,6 +58,7 @@ def search_alpha_awq_ssz(
     down_weight: torch.Tensor,
     search_step: float = 0.1,
     ssz_step: int = 10,
+    weight_bits: int = 4,
 ) -> Tuple[float, float]:
     """Search alpha (beta=0) on intermediate act × down weight (UpDown subgraph)."""
     w = down_weight.float()
@@ -69,7 +79,7 @@ def search_alpha_awq_ssz(
     for alpha in np.round(np.arange(0.0, 1.0 + search_step, search_step), 2):
         scale = make_scales_from_alpha_beta(a_max, w_max, float(alpha), 0.0)
         sa = a / scale
-        sw = fake_quant_weight_ssz(w * scale.unsqueeze(0), step=ssz_step)
+        sw = fake_quant_weight_ssz(w * scale.unsqueeze(0), step=ssz_step, bits=weight_bits)
         qout = _quant_int8_sym(sa) @ sw.T
         mse = ((qout - fp).pow(2).mean().sqrt() / normal).item()
         if mse <= best_mse:
@@ -94,6 +104,7 @@ class FlexAwqSszTransform(PreprocessTransform):
         includes: List[str] = list(cfg.get("include") or [])
         search_step = float(cfg.get("search_step", 0.1))
         ssz_step = int(cfg.get("ssz_step", 10))
+        weight_bits = int(cfg.get("weight_bits", 4))
         use_calib = bool(cfg.get("use_calib_acts", False))
         if not includes:
             logger.warning("flex_awq_ssz: empty include; skip")
@@ -144,6 +155,7 @@ class FlexAwqSszTransform(PreprocessTransform):
                     wd,
                     search_step=search_step,
                     ssz_step=ssz_step,
+                    weight_bits=weight_bits,
                     use_calib=use_calib,
                 )
                 done += 1
@@ -171,7 +183,8 @@ class FlexAwqSszTransform(PreprocessTransform):
             else:
                 act_s, wd_s = act, wd
             alpha, mse = search_alpha_awq_ssz(
-                act_s, wd_s, search_step=search_step, ssz_step=ssz_step
+                act_s, wd_s, search_step=search_step, ssz_step=ssz_step,
+                weight_bits=weight_bits,
             )
             a_max = act.float().abs().amax(dim=0) if act.dim() > 1 else act.float().abs()
             scales = make_scales_from_alpha_beta(
@@ -199,6 +212,7 @@ class FlexAwqSszTransform(PreprocessTransform):
         *,
         search_step: float,
         ssz_step: int,
+        weight_bits: int,
         use_calib: bool,
     ) -> None:
         """Per-expert AWQ on fused gate_up (up = second half) and down."""
@@ -232,7 +246,8 @@ class FlexAwqSszTransform(PreprocessTransform):
             else:
                 act_s, wd_s = act, down_e
             alpha, _mse = search_alpha_awq_ssz(
-                act_s, wd_s, search_step=search_step, ssz_step=ssz_step
+                act_s, wd_s, search_step=search_step, ssz_step=ssz_step,
+                weight_bits=weight_bits,
             )
             a_max = act.float().abs().amax(dim=0) if act.dim() > 1 else act.float().abs()
             scales[e] = make_scales_from_alpha_beta(
