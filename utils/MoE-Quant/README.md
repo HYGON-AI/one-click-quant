@@ -81,7 +81,7 @@ python pack_quantized_model.py \
 
 - [Step5 GPTQ](../../examples/step/README.md)
 - [GLM-5.3 / GLM-5.3-Flash GPTQ](../../examples/glm/README.md#glm-53--glm-53-flash-混合精度-gptq-w4a8)
-- [Qwen4-35B-A3B GPTQ](../../examples/qwen/README.md#qwen4-35b-a3b-混合精度-gptq-w4a8)
+- [Qwen4-35B-A3B GPTQ](../../examples/qwen/Qwen4-35B-A3B/README.md)
 
 ### 已支持模型
 - DeepSeek-V3 (DeepseekV3ForCausalLM)

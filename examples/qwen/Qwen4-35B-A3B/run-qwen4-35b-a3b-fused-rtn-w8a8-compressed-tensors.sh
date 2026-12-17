@@ -26,7 +26,7 @@ export PYTHONPATH="${ROOT}:${PYTHONPATH:-}"
 MODEL=""
 SAVE_DIR=""
 NPROC=4
-RECIPE="${ROOT}/preprocess/recipes/qwen4_35b_a3b_rtn.yaml"
+RECIPE="${ROOT}/preprocess/recipes/qwen4_35b_a3b.yaml"
 MAX_SHARD_MB=8192
 EP_LAYOUT=layer
 LAYER_BUDGET_GB=24
@@ -43,9 +43,10 @@ Required:
   --save-dir PATH           Output directory for the quantized model
 
 Optional:
+  --overwrite-save-dir      Explicitly clear an existing output directory before packing
   --nproc N                 GPUs per node (default: ${NPROC})
   --recipe PATH             Preprocess recipe
-                            (default: <repo>/preprocess/recipes/qwen4_35b_a3b_rtn.yaml)
+                            (default: <repo>/preprocess/recipes/qwen4_35b_a3b.yaml)
   --ep-layout LAYOUT        Expert-parallel layout (default: ${EP_LAYOUT})
   --layer-budget-gb N       Per-layer streaming budget GiB (default: ${LAYER_BUDGET_GB})
   --max-shard-size-mb N     Max safetensors shard size MB (default: ${MAX_SHARD_MB})
@@ -82,11 +83,15 @@ if [[ -z "${MODEL}" || -z "${SAVE_DIR}" ]]; then
   exit 1
 fi
 
+# Non-expert INT8 targets (experts get INT8 via --bits 8). Includes Qwen4 PLE/MTP.
 FORCE_INT8="$(cat <<'EOF' | tr '\n' ',' | sed 's/,$//'
 re:.*self_attn\.(?:q_proj|k_proj|v_proj)$
 re:.*mlp\.shared_expert\.(?:gate|up|down)_proj$
 re:.*linear_attn\.(?:in_proj_qkv|in_proj_z)$
 re:.*ngram_embedding\.shard_\d+$
+re:.*\.ple\.(?:key_proj|value_proj)$
+re:^mtp\.fc_(?:embedding|hidden)$
+re:^mtp\.layers\.\d+\.self_attn\.o_proj$
 EOF
 )"
 
@@ -104,7 +109,6 @@ ARGS=(
   --model "${MODEL}"
   --preprocess-recipe "${RECIPE}"
   --save-dir "${SAVE_DIR}"
-  --overwrite-save-dir
   --dtype bfloat16
   --device auto
   --bits 8
