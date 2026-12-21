@@ -37,13 +37,13 @@ GLM-5.3 (GlmMoeDsaForCausalLM) BF16 / FP8 -> 混合精度 INT4/INT8 W4A8+W8A8 �
         同一个 scale (Flash 脚本用 fp32 scale 量化、存 bf16 scale)。
   INT8: scale = absmax/127 (落盘 fp32), q = round(w/scale) ∈ [-127,127] (int-quantized)
 
-推理端 (DCU sglang, GlmMoeDsaForCausalLM / GlmMoeDsaForCausalLMNextN) 相关约束:
+推理端 (HCU sglang, GlmMoeDsaForCausalLM / GlmMoeDsaForCausalLMNextN) 相关约束:
   - routed experts INT4 由 HCUCompressedTensorsW4A8Int8DynamicMoE 加载 (W4A8 动态 per-token)。
   - q_a_proj + kv_a_proj_with_mqa 运行时融合为 fused_qkv_a_proj_with_mqa, 两者同为 INT8。
-  - shared experts 必须不融合进 routed experts 的 FusedMoE (精度不同)。DCU (gfx < 9.4)
+  - shared experts 必须不融合进 routed experts 的 FusedMoE (精度不同)。HCU (gfx < 9.4)
     上 sglang 自动关闭该融合; 其它平台请加 --disable-shared-experts-fusion。
   - indexer wk 在 CUDA 上会与 weights_proj 融合成 bf16 的 wk_weights_proj, 而 INT8 wk 无法
-    装进该融合参数; DCU 不融合。CUDA 上需设置 SGLANG_DISABLE_DSA_INDEXER_FUSION=1。
+    装进该融合参数; HCU 不融合。CUDA 上需设置 SGLANG_DISABLE_DSA_INDEXER_FUSION=1。
   - MTP 层在运行时不叫 model.layers.78: 解码块在 model.decoder.*, eh_proj/enorm/hnorm/
     shared_head 在 model.*。因此 ignore 规则不带 layers.N 锚点; group_int4 的主干 target
     用显式层号 (3..77), --mtp-int4 时另加 model.decoder.mlp.experts.* target。

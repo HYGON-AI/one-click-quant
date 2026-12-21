@@ -24,7 +24,7 @@
 
 ## 2. 使用限制（硬约束）
 
-1. **环境**：需适配当前 NVIDIA/DCU 的 PyTorch，并安装 `nvidia-modelopt[hf]==0.47.0`（版本以 README 为准；保留厂商 PyTorch）。
+1. **环境**：需适配当前 NVIDIA/HCU 的 PyTorch，并安装 `nvidia-modelopt[hf]==0.47.0`（版本以 README 为准；保留厂商 PyTorch）。
 2. **工作目录**：从 **one-click-quant 仓库根**运行；`--output` **不得覆盖已有文件**。
 3. **模型输入**：本地 HF 目录（`config.json` + safetensors）。支持浮点；已接入解码的 Block FP8 / MXFP4 等可分析（须先解码到 FP16/BF16/FP32 工作精度）。通用单卡路径依赖兼容的 Transformers 与 ModelOpt；自定义架构可按 §4 扩展。
 4. **单卡模式**：默认 `--parallel single` 需单卡装下**完整解码模型 + 评分开销**。装不下则不得强制坚持单卡。
@@ -62,7 +62,7 @@ python -m utils.auto_quantize \
 
 - `open-platypus` 可换成本地 `.txt` / `.json` / `.jsonl`（每行一条文本字段）。
 - 需要自定义代码时加 `--trust-remote-code`。
-- DCU 设备名仍用 `cuda:0`（配合 `HIP_VISIBLE_DEVICES`）。
+- HCU 设备名仍用 `cuda:0`（配合 `HIP_VISIBLE_DEVICES`）。
 
 ### 3.3 EP（已注册且验证兼容的模型）
 

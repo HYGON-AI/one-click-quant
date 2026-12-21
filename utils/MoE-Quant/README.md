@@ -58,7 +58,7 @@ torchrun --nnodes=1 --nproc-per-node=8 --master_port 29501 quant.py \
 裸字符串为精确等值。注意 vLLM 会融合 `q/k/v_proj` 与 `gate/up_proj`，
 这三者必须同进同退，否则加载时报 `vLLM requires all to use the same scheme`。
 
-> **W4A8 说明**：DCU 上 sglang 的 `HCUCompressedTensorsW4A8Int8DynamicMoE` 可加载
+> **W4A8 说明**：HCU 上 sglang 的 `HCUCompressedTensorsW4A8Int8DynamicMoE` 可加载
 > compressed-tensors INT4（pack-quantized, channel）路由专家 + 动态 per-token INT8 激活，
 > 其它 Linear 需为 INT8 W8A8（int-quantized）。用 `--force_int8` 指定 GPTQ 量化为 INT8 的层，
 > 打包时加 `--activation-bits 8`，会生成 `group_int4` + `group_int8` 两个 config_groups。
