@@ -31,7 +31,7 @@ def _kimi_modeling(path):
     import transformers.utils.generic as generic
 
     if torch.version.hip:
-        # FLA 0.6 selects bf16x3 from the Triton version alone, but the DCU
+        # FLA 0.6 selects bf16x3 from the Triton version alone, but the HCU
         # backend does not support it. Use its full-precision fallback before
         # any KDA backward kernel is compiled; keep the installed FLA unchanged.
         import triton.language as tl

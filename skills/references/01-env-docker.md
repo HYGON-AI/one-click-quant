@@ -52,7 +52,7 @@ docker exec -it "$NAME" bash
 | 栈 | 典型设备参数 | 可见设备环境变量 |
 |---|---|---|
 | NVIDIA Docker | `--gpus all` | `CUDA_VISIBLE_DEVICES` |
-| ROCm / DCU 等 | 按镜像文档挂 `/dev/kfd`、`/dev/dri` 等 | `HIP_VISIBLE_DEVICES` 或厂商文档指定变量 |
+| ROCm / HCU 等 | 按镜像文档挂 `/dev/kfd`、`/dev/dri` 等 | `HIP_VISIBLE_DEVICES` 或厂商文档指定变量 |
 | 仅 CPU 冒烟 | 不挂 GPU | 无 |
 
 Agent 检查清单：

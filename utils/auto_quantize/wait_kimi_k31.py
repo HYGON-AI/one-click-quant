@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wait for four idle DCUs, then run K3.1 Pro streaming W4A8/W8A8 analysis."""
+"""Wait for four idle HCUs, then run K3.1 Pro streaming W4A8/W8A8 analysis."""
 
 import argparse
 from datetime import datetime
