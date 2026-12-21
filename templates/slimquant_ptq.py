@@ -132,12 +132,19 @@ _SCHEME_TO_QUANT_TYPE: dict[str, str] = {
 
 def _get_signature(config: dict) -> tuple[int, int]:
     def _get(key: str):
-        if key in config:
-            return config[key]
-        tc = config.get("text_config", {})
-        if key in tc:
-            return tc[key]
-        raise KeyError(f"'{key}' not found in config (top-level or text_config)")
+        value = config.get(key)
+        if value is not None:
+            return value
+        for nest_name in ("text_config", "transformer_layer_config"):
+            nested = config.get(nest_name) or {}
+            if isinstance(nested, dict):
+                value = nested.get(key)
+                if value is not None:
+                    return value
+        raise KeyError(
+            f"'{key}' not found in config "
+            "(top-level, text_config, or transformer_layer_config)"
+        )
 
     return (_get("hidden_size"), _get("num_hidden_layers"))
 
