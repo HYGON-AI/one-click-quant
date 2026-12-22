@@ -4,71 +4,46 @@ from __future__ import annotations
 
 from typing import Dict, List, Tuple
 
-import numpy as np
 import torch
 from loguru import logger
 
+from preprocess.calib import select_activations
+from preprocess.quantization import QuantSpec, module_spec, quantize_int8_sym
+from preprocess.transforms.search import record_search, search_scales
 from preprocess.io import WeightStore
 from preprocess.transforms.absorb import (
     absorb_gemma_tied_hc,
+    absorb_fused_gate_up_down,
+    absorb_mla_ov,
     absorb_norm_linear,
-    as_act_matrix,
+    absorb_up_down,
     compute_weight_channel_max,
     expand_module_globs,
-    make_scales_from_alpha_beta,
     module_name_from_weight,
+    match_include,
     require_float_weight,
+    scale_last_dim,
 )
 from preprocess.transforms.base import PreprocessContext, PreprocessTransform
+from preprocess.transforms.subgraph import Subgraph, resolve_subgraphs
+
+
+def _shared_status(ctx, payload):
+    if not ctx.extras.get("shared_ep"):
+        return [payload]
+    import torch.distributed as dist
+    gathered = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, payload)
+    return gathered
+
+
+_quant_int8_sym = quantize_int8_sym
 
 
 @torch.no_grad()
-def _quant_int8_sym(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
-    xmax = x.abs().amax(dim=dim, keepdim=True).clamp(min=1e-8)
-    q = torch.round(x / (xmax / 127)).clamp(-127, 127)
-    return q * (xmax / 127)
-
-
-@torch.no_grad()
-def search_alpha_beta(
-    act: torch.Tensor,
-    weight: torch.Tensor,
-    search_step: float = 0.1,
-) -> Tuple[float, float, float]:
-    """Grid-search alpha with beta=1-alpha, then refine beta. Returns (alpha, beta, mse)."""
-    w = weight.float()
-    a = as_act_matrix(act)
-    if a.shape[0] > 2048:
-        idx = torch.randperm(a.shape[0])[:2048]
-        a = a[idx]
-
-    fp = a @ w.T
-    normal = (fp.pow(2).mean().sqrt()).clamp(min=1e-8)
-
-    def eval_ab(alpha: float, beta: float) -> float:
-        scale = make_scales_from_alpha_beta(
-            a.abs().amax(dim=0),
-            compute_weight_channel_max(w, along="in"),
-            alpha,
-            beta,
-        )
-        sa = a / scale
-        sw = w * scale.unsqueeze(0)
-        qout = _quant_int8_sym(sa) @ _quant_int8_sym(sw).T
-        return ((qout - fp).pow(2).mean().sqrt() / normal).item()
-
-    best_alpha, best_mse = 0.0, float("inf")
-    for alpha in np.round(np.arange(0.0, 1.0 + search_step, search_step), 2):
-        mse = eval_ab(float(alpha), float(1.0 - alpha))
-        if mse <= best_mse:
-            best_mse, best_alpha = mse, float(alpha)
-
-    best_beta, best_mse2 = 0.0, best_mse
-    for beta in np.round(np.arange(0.0, 1.0 + search_step, search_step), 2):
-        mse = eval_ab(best_alpha, float(beta))
-        if mse <= best_mse2:
-            best_mse2, best_beta = mse, float(beta)
-    return best_alpha, best_beta, best_mse2
+def search_alpha_beta(act, weight, search_step=0.1):
+    result = search_scales(act, [(weight, QuantSpec())], search_step=search_step)
+    return result.alpha, result.beta, result.error
 
 
 def _default_act_proxy(weight: torch.Tensor) -> torch.Tensor:
@@ -103,7 +78,7 @@ def _incremental_in_channel_max(
     for mod in modules:
         key = weights.weight_key(mod)
         w = require_float_weight(weights, key, "flex_smooth")
-        m = compute_weight_channel_max(w, along="in").cpu()
+        m = w.float().reshape(-1, w.shape[-1]).abs().amax(0).cpu()
         acc = m if acc is None else torch.maximum(acc, m)
         del w
     if acc is None:
@@ -135,6 +110,20 @@ def _hidden_rows(weight: torch.Tensor, hidden: int, hc: int, max_rows: int = 409
 class FlexSmoothTransform(PreprocessTransform):
     name = "flex_smooth_quant"
 
+    def calibration_targets(self, weights, ctx):
+        cfg = ctx.recipe.get(self.name, {})
+        graphs = resolve_subgraphs(weights, ctx, cfg)
+        result = set()
+        for graph in graphs:
+            if graph.kind == "norm-linear":
+                present = [s for s in graph.targets
+                           if weights.weight_key(s) is not None and ctx.owns_module(s)]
+                search = _select_search_consumers(present, int(cfg.get("max_search_consumers", 8)))
+                result.update(search[:1])
+            else:
+                result.add(graph.search_target)
+        return sorted(result)
+
     def apply(self, weights: WeightStore, ctx: PreprocessContext) -> None:
         adapter = ctx.require_adapter()
         cfg = ctx.recipe.get("flex_smooth_quant", {})
@@ -158,54 +147,43 @@ class FlexSmoothTransform(PreprocessTransform):
             ctx.rank,
             ctx.world_size,
         )
-        if not use_calib or not ctx.act_stats:
-            logger.warning(
-                "flex_smooth_quant: no calib acts — using |W| column max as act proxy "
-                "(set use_calib_acts + --act-stats for real activation-aware search)"
-            )
+        self._apply_pairs(weights, ctx, cfg)
+        if not use_calib:
+            logger.warning("flex_smooth_quant: weight-proxy mode; no real calibration samples")
 
-        # Group by shared Norm via adapter LN map (completeness source of truth).
-        groups: Dict[str, List[str]] = {}
+        # Resolve the same dependency graph used by calibration_targets and the
+        # pair transforms.  This prevents AWQ and Smooth from disagreeing about
+        # which consumers belong to a shared NormLinear group.
+        graphs = resolve_subgraphs(weights, ctx, cfg)
+        groups: Dict[str, List[str]] = {
+            graph.source: list(graph.targets)
+            for graph in graphs
+            if graph.kind == "norm-linear" and graph.source is not None
+        }
         skipped = 0
-        for wname in targets:
-            mod = module_name_from_weight(wname)
-            mapping = adapter.resolve_norm_linear(mod, ctx.text_config)
-            if mapping is None:
-                logger.warning(
-                    "flex_smooth_quant: {} not in adapter NormLinear map; "
-                    "skip orphan absorb (UpDown seeds belong in flex_awq_ssz)",
-                    mod,
-                )
-                skipped += 1
-                continue
-            norm, siblings = mapping
-            if not ctx.owns_module(norm):
-                continue
-            groups.setdefault(norm, siblings)
 
         done = 0
+        group_sets = _shared_status(ctx, sorted(groups))
+        if any(names != sorted(groups) for names in group_sets):
+            raise ValueError("shared Norm groups differ across EP ranks")
         norm_style = adapter.norm_affine()
         text_cfg = ctx.text_config
         hidden = int(text_cfg.get("hidden_size") or 0)
         hc = int(text_cfg.get("hc_count") or 1)
-        for norm, siblings in groups.items():
-            if weights.weight_key(norm) is None:
-                logger.warning("flex_smooth_quant: norm {} missing; skip", norm)
-                continue
+        for norm, siblings in sorted(groups.items()):
+            errors = _shared_status(ctx, None if weights.weight_key(norm) else f"missing norm {norm}")
+            if any(errors):
+                raise ValueError(f"invalid shared Norm group: {errors}")
             present = [s for s in siblings if weights.weight_key(s) is not None]
             partners = [
                 p
                 for p in adapter.hidden_smooth_partners(norm, text_cfg)
                 if weights.weight_key(p) is not None and ctx.owns_module(p)
             ]
-            if set(present) != set(siblings) and siblings:
-                missing = sorted(set(siblings) - set(present))
-                logger.warning(
-                    "flex_smooth_quant: {} missing consumers {}; absorbing only {}",
-                    norm,
-                    missing,
-                    present,
-                )
+            missing = [s for s in siblings if s not in present and ctx.owns_module(s)]
+            errors = _shared_status(ctx, missing)
+            if any(errors):
+                raise ValueError(f"{norm}: missing required consumers {errors}")
             nw = require_float_weight(weights, weights.weight_key(norm), "flex_smooth")
             tied = (
                 norm_style == "gemma"
@@ -249,57 +227,53 @@ class FlexSmoothTransform(PreprocessTransform):
                     len(present),
                     len(search_mods),
                 )
-            ws = [
-                require_float_weight(weights, weights.weight_key(s), "flex_smooth")
-                for s in search_mods
-            ]
-            in_dim = ws[0].shape[-1]
-            if any(w.shape[-1] != in_dim or w.dim() != 2 for w in ws):
-                raise ValueError(f"flex_smooth: in_features mismatch under {norm}")
-            merged = torch.cat(ws, dim=0)
-            del ws
-
-            seed_mod = search_mods[0]
-            if use_calib and seed_mod in ctx.act_stats:
-                act = ctx.act_stats[seed_mod]
-            elif use_calib and norm in ctx.act_stats:
-                act = ctx.act_stats[norm]
-            else:
-                act = _default_act_proxy(merged)
-
-            max_cuda_elems = 512 * 1024**2  # ~2 GiB bf16 / ~4 GiB fp32
-            if (
-                ctx.device.type == "cuda"
-                and merged.numel() + act.numel() <= max_cuda_elems
-            ):
-                act_s = act.to(ctx.device)
-                merged_s = merged.to(ctx.device)
-            else:
-                if ctx.device.type == "cuda":
-                    logger.info(
-                        "flex_smooth: {} search tensor still large "
-                        "(numel={}); search on CPU",
-                        norm,
-                        merged.numel(),
-                    )
-                act_s, merged_s = act, merged
-            alpha, beta, mse = search_alpha_beta(act_s, merged_s, search_step=search_step)
-            del merged_s, act_s
-            a_max = act.float().abs().amax(dim=0) if act.dim() > 1 else act.float().abs()
-            # Channel max over ALL consumers without building a giant cat.
-            w_max = (
-                _incremental_in_channel_max(weights, present)
-                if len(search_mods) < len(present)
-                else compute_weight_channel_max(merged, along="in").cpu()
+            prepared = None
+            error = None
+            try:
+                w_max = _incremental_in_channel_max(weights, present).to(ctx.device)
+                act, source = select_activations(ctx, search_mods, cfg, lambda: w_max.unsqueeze(0))
+                prepared = w_max, act, source
+            except Exception as exc:
+                error = str(exc)
+            statuses = _shared_status(ctx, (error, prepared is not None and prepared[1] is None))
+            if any(status[0] is not None for status in statuses):
+                raise ValueError(f"{norm}: invalid calibration/statistics {statuses}")
+            w_max, act, source = prepared
+            if any(status[1] for status in statuses):
+                act, source = None, "missing_calibration_on_ep_rank"
+            if act is None:
+                record_search(ctx, norm, None, source=source)
+                continue
+            shared_ep = bool(ctx.extras.get("shared_ep")) and any(not ctx.owns_module(s) for s in siblings)
+            consumers = []
+            for module in search_mods:
+                weight = require_float_weight(weights, weights.weight_key(module), "flex_smooth")
+                multiplicity = 1 / ctx.world_size if shared_ep and ".experts." not in module else 1.0
+                # ModelSlim's Smooth search always judges the scale with W8A8
+                # QDQ. The final pack may use W4 for routed experts, but that
+                # deployment choice must not change the selected Smooth scale.
+                consumers.append((weight, module_spec(
+                    ctx,
+                    module,
+                    default_bits=int(cfg.get("search_weight_bits", 8)),
+                    default_weight_method="rtn",
+                    use_plan=False,
+                ), multiplicity))
+            result = search_scales(
+                act.to(ctx.device), consumers,
+                search_step=search_step, weight_max=w_max,
+                max_tokens=cfg.get("max_search_tokens", 2048),
+                distributed=shared_ep,
+                keep_first_minimum=getattr(adapter, "keep_first_search_minimum", False),
+                statistic=cfg.get("scale_statistic", cfg.get("act_statistic", "abs_max")),
+                act_max=ctx.extras.get("activation_statistic"),
+                act_count=ctx.extras.get("activation_statistic_count"),
+                alpha=cfg.get("alpha"), beta=cfg.get("beta"),
             )
-            del merged
-            scales = make_scales_from_alpha_beta(
-                a_max.cpu(),
-                w_max,
-                alpha,
-                beta,
-            )
-            absorb_norm_linear(weights, norm, present, scales, norm_style=norm_style)
+            absorb_norm_linear(weights, norm, present, result.scales, norm_style=norm_style)
+            record_search(ctx, norm, result, source=source, tokens=act.shape[0],
+                          consumers=len(present), evaluated_consumers=len(search_mods))
+            alpha, beta, mse = result.alpha, result.beta, result.error
             done += 1
             logger.info(
                 "smooth {} consumers={} search_on={} alpha={:.2f} beta={:.2f} mse={:.4f}",
@@ -317,6 +291,110 @@ class FlexSmoothTransform(PreprocessTransform):
             skipped,
             ctx.rank,
         )
+
+    def _apply_pairs(self, weights, ctx, cfg):
+        for graph in resolve_subgraphs(weights, ctx, cfg):
+            if graph.kind == "norm-linear":
+                continue
+            if graph.kind == "non-fusion":
+                self._apply_nonfusion_pair(weights, ctx, cfg, graph)
+                continue
+            src, dst = graph.source, graph.search_target
+            w = require_float_weight(weights, weights.weight_key(dst), "Flex pair")
+            source_w = require_float_weight(weights, weights.weight_key(src), "Flex pair")
+            if graph.kind == "up-down" and w.dim() == source_w.dim() == 3:
+                if source_w.shape[0] != w.shape[0] or source_w.shape[1] != 2 * w.shape[2] \
+                        or source_w.shape[2] != w.shape[1]:
+                    raise ValueError("fused Smooth UpDown has incompatible gate/up/down layout")
+                scales = []
+                for expert in range(w.shape[0]):
+                    act, source = select_activations(
+                        ctx, [dst], cfg, lambda w=w, expert=expert: _default_act_proxy(w[expert]),
+                        expert=expert, num_experts=w.shape[0],
+                    )
+                    if act is None:
+                        scales.append(torch.ones(w.shape[-1], device=w.device))
+                        record_search(ctx, dst, None, source=source, expert=expert,
+                                      subgraph=graph.kind)
+                        continue
+                    result = search_scales(
+                        act.to(ctx.device), [(w[expert], module_spec(
+                            ctx, dst,
+                            default_bits=int(cfg.get("search_weight_bits", 8)),
+                            default_weight_method="rtn", use_plan=False,
+                        ))],
+                        search_step=float(cfg.get("search_step", 0.1)),
+                        act_max=ctx.extras.get("activation_statistic"),
+                        statistic=cfg.get("scale_statistic", cfg.get("act_statistic", "abs_max")),
+                        alpha=cfg.get("alpha"), beta=cfg.get("beta"),
+                        max_tokens=cfg.get("max_search_tokens", 2048),
+                    )
+                    scales.append(result.scales)
+                    record_search(ctx, dst, result, source=source, expert=expert,
+                                  subgraph=graph.kind)
+                absorb_fused_gate_up_down(weights, src, dst, torch.stack(scales))
+                continue
+            if w.dim() != 2:
+                raise ValueError("pair Smooth requires a 2D linear; use fused AWQ for stacked experts")
+            act, source = select_activations(ctx, [dst], cfg, lambda: _default_act_proxy(w))
+            if act is None:
+                record_search(ctx, dst, None, source=source, subgraph=graph.kind)
+                continue
+            result = search_scales(
+                act.to(ctx.device), [(w, module_spec(
+                    ctx,
+                    dst,
+                    default_bits=int(cfg.get("search_weight_bits", 8)),
+                    default_weight_method="rtn",
+                    use_plan=False,
+                ))],
+                search_step=float(cfg.get("search_step", 0.1)),
+                act_max=ctx.extras.get("activation_statistic"),
+                statistic=cfg.get("scale_statistic", cfg.get("act_statistic", "abs_max")),
+                alpha=cfg.get("alpha"), beta=cfg.get("beta"),
+                max_tokens=cfg.get("max_search_tokens", 2048),
+            )
+            if graph.kind == "ov":
+                absorb_mla_ov(weights, src, dst, result.scales,
+                              heads=graph.metadata["heads"],
+                              key_dim=graph.metadata["key_dim"],
+                              value_dim=graph.metadata["value_dim"],
+                              num_key_value_heads=graph.metadata.get("num_key_value_heads"),
+                              group_method=graph.metadata.get("group_method"))
+            elif graph.kind == "linear-linear":
+                absorb_up_down(weights, src, dst, result.scales)
+            elif graph.kind == "up-down":
+                absorb_up_down(weights, src, dst, result.scales)
+            record_search(ctx, dst, result, source=source, subgraph=graph.kind)
+
+    @staticmethod
+    def _apply_nonfusion_pair(weights, ctx, cfg, graph: Subgraph):
+        sink = ctx.extras.get("nonfusion_scale_sink")
+        if sink is None:
+            raise ValueError(
+                "FlexSmooth NonFusion requires ctx.extras['nonfusion_scale_sink']; "
+                "a static checkpoint cannot absorb the inverse runtime input scale"
+            )
+        target = graph.search_target
+        w = require_float_weight(weights, weights.weight_key(target), "NonFusion Smooth")
+        act, source = select_activations(ctx, [target], cfg, lambda: _default_act_proxy(w))
+        if act is None:
+            record_search(ctx, target, None, source=source, subgraph=graph.kind)
+            return
+        result = search_scales(
+            act.to(ctx.device), [(w, module_spec(ctx, target,
+                default_bits=int(cfg.get("search_weight_bits", 8)),
+                default_weight_method="rtn", use_plan=False))],
+            search_step=float(cfg.get("search_step", 0.1)),
+            act_max=ctx.extras.get("activation_statistic"),
+            statistic=cfg.get("scale_statistic", cfg.get("act_statistic", "abs_max")),
+            alpha=cfg.get("alpha"), beta=cfg.get("beta"),
+            max_tokens=cfg.get("max_search_tokens", 2048),
+        )
+        weights.set(weights.weight_key(target), scale_last_dim(w, result.scales))
+        sink(graph, result.scales.detach().cpu())
+        record_search(ctx, target, result, source=source, subgraph=graph.kind,
+                      requires_runtime_hook=True)
 
     def _smooth_gemma_tied(
         self,
@@ -349,14 +427,9 @@ class FlexSmoothTransform(PreprocessTransform):
             logger.warning("flex_smooth_quant: tied group {} has no usable rows; skip", norm)
             return
         merged = torch.cat(rows, dim=0)
-        if use_calib and norm in ctx.act_stats and ctx.act_stats[norm].shape[-1] == hidden:
-            act = ctx.act_stats[norm]
-        elif use_calib and hidden_mods and hidden_mods[0] in ctx.act_stats:
-            act = ctx.act_stats[hidden_mods[0]]
-            if act.shape[-1] != hidden:
-                act = _default_act_proxy(merged)
-        else:
-            act = _default_act_proxy(merged)
+        if use_calib:
+            raise ValueError(f"{norm}: HC tied calibration requires a model-specific subgraph runner")
+        act = _default_act_proxy(merged)
         max_cuda_elems = 512 * 1024**2
         if (
             ctx.device.type == "cuda"
@@ -366,16 +439,16 @@ class FlexSmoothTransform(PreprocessTransform):
             merged_s = merged.to(ctx.device)
         else:
             act_s, merged_s = act, merged
-        alpha, beta, mse = search_alpha_beta(act_s, merged_s, search_step=search_step)
-        a_max = act.float().abs().amax(dim=0) if act.dim() > 1 else act.float().abs()
-        if a_max.numel() != hidden:
-            a_max = merged.float().abs().amax(dim=0)
-        scales = make_scales_from_alpha_beta(
-            a_max.cpu(),
-            compute_weight_channel_max(merged, along="in").cpu(),
-            alpha,
-            beta,
-        )
+        if ctx.extras.get("quant_specs") is not None and any(module_spec(ctx, m).bits is not None for m in wide):
+            raise ValueError("HC wide-consumer quantization requires a model-specific subgraph runner")
+        consumers = [(require_float_weight(weights, weights.weight_key(m), "HC smooth"),
+                      module_spec(ctx, m, default_bits=8, default_weight_method="rtn",
+                                  use_plan=False)) for m in hidden_mods]
+        result = search_scales(act_s, consumers, search_step=search_step,
+                               weight_max=compute_weight_channel_max(merged_s, along="in"))
+        scales = result.scales
+        alpha, beta, mse = result.alpha, result.beta, result.error
+        record_search(ctx, norm, result, source="weight_proxy_hc")
         wide_ok = []
         hidden_ok = []
         for name in wide:

@@ -127,7 +127,10 @@ def make_scales_from_alpha_beta(
         w = w.to(device=a.device)
     if a.numel() != w.numel():
         raise ValueError(f"act_max ({a.numel()}) and weight_max ({w.numel()}) length mismatch")
-    return (a**alpha) / (w**beta)
+    scales = (a**alpha) / (w**beta)
+    if not torch.isfinite(scales).all() or not (scales > 0).all():
+        raise ValueError("smooth scales must be finite and positive")
+    return scales.clamp(min=1e-5)
 
 
 def _scale_linear_in(weights: WeightStore, module: str, scales: torch.Tensor, factor: float = 1.0) -> None:
@@ -186,6 +189,8 @@ def absorb_up_down(
     s = scales.float().reshape(-1).to(wu.device).clamp(min=1e-5)
     if s.numel() != inter:
         raise ValueError(f"up-down scales length {s.numel()} != intermediate {inter}")
+    if not torch.isfinite(s).all():
+        raise ValueError("up-down scales must be finite")
 
     weights.set(up_key, (wu.float() / s.unsqueeze(1)).to(wu.dtype))
     bias_key = f"{up_module}.bias"
@@ -249,6 +254,42 @@ def scale_last_dim(weight: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     return (weight.float() * s.view(*view)).to(dtype=weight.dtype)
 
 
+@torch.no_grad()
+def absorb_mla_ov(weights, source, target, scales, *, heads, key_dim, value_dim,
+                  num_key_value_heads=None, group_method=None):
+    """Scale only MLA value rows; projected keys and attention scores stay intact."""
+    src_key, dst_key = weights.weight_key(source), weights.weight_key(target)
+    if src_key is None or dst_key is None:
+        raise ValueError("MLA OV requires both source and target")
+    src = require_float_weight(weights, src_key, "MLA OV")
+    dst = require_float_weight(weights, dst_key, "MLA OV")
+    s = scales.float().reshape(-1).to(src.device)
+    if (heads <= 0 or value_dim <= 0 or key_dim < 0 or src.dim() != 2 or dst.dim() != 2
+            or src.shape[0] != heads * (key_dim + value_dim)
+            or dst.shape[1] != heads * value_dim or s.numel() != dst.shape[1]
+            or not torch.isfinite(s).all() or not (s > 0).all()):
+        raise ValueError("invalid MLA OV layout or scales")
+    if group_method in ("max", "mean") and num_key_value_heads is not None:
+        kv_heads = int(num_key_value_heads)
+        if kv_heads <= 0 or heads % kv_heads:
+            raise ValueError("MLA OV heads must be divisible by num_key_value_heads")
+        ratio = heads // kv_heads
+        grouped = s.reshape(heads, value_dim).reshape(kv_heads, ratio, value_dim)
+        grouped = grouped.amax(1) if group_method == "max" else grouped.mean(1)
+        s = grouped.repeat_interleave(ratio, dim=0).reshape(-1)
+    view = src.float().reshape(heads, key_dim + value_dim, -1).clone()
+    view[:, key_dim:] /= s.reshape(heads, value_dim, 1)
+    bias_key = source + ".bias"
+    bias = None
+    if weights.has(bias_key):
+        bias = weights.get(bias_key).float().reshape(heads, key_dim + value_dim).clone()
+        bias[:, key_dim:] /= s.reshape(heads, value_dim)
+    weights.set(src_key, view.reshape_as(src).to(src.dtype))
+    weights.set(dst_key, scale_last_dim(dst, s))
+    if bias is not None:
+        weights.set(bias_key, bias.flatten().to(weights.get(bias_key).dtype))
+
+
 # Alias kept for call-site clarity.
 absorb_up_down_clean = absorb_up_down
 
@@ -282,6 +323,17 @@ def absorb_norm_linear(
     s = scales.float().reshape(-1).to(nw.device).clamp(min=1e-5)
     if nw.dim() != 1 or nw.numel() != s.numel():
         raise ValueError(f"{norm_module}: norm dim {tuple(nw.shape)} != scales {s.numel()}")
+
+    # Validate the entire dependency group before the first mutation.
+    if not torch.isfinite(s).all():
+        raise ValueError("norm-linear scales must be finite")
+    for lin in linear_modules:
+        key = weights.weight_key(lin)
+        if key is None:
+            raise KeyError(f"missing linear weight for {lin}")
+        w = require_float_weight(weights, key, "absorb_norm_linear")
+        if w.shape[-1] != s.numel():
+            raise ValueError(f"{lin}: in_features does not match norm {norm_module}")
 
     for lin in linear_modules:
         key = weights.weight_key(lin)

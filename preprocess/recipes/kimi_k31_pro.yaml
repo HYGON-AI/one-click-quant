@@ -1,0 +1,44 @@
+# Real inputs must come from --calib-data or a compatible staged --act-stats cache.
+adapter: kimi_k31_pro
+unpack_mxfp4: true
+transforms: [flex_awq_ssz, flex_smooth_quant]
+
+# Match the reference W4A8 recipe. SSZ is used by routed W4 experts while
+# attention, shared-expert and dense W8 modules keep channel-wise RTN/minmax.
+weight_quantization:
+  methods:
+    4: ssz
+    8: rtn
+  ssz_step: 10
+
+flex_awq_ssz:
+  use_calib_acts: true
+  # Sparse routing can leave some experts unseen. Keep the explicit weight
+  # proxy for those experts so they receive the same compensation coverage as
+  # the reference recipe.
+  calib_missing: proxy
+  min_calib_tokens: 8
+  weight_method: ssz
+  ssz_step: 10
+  scale_statistic: abs_mean
+  search_step: 0.1
+  max_search_tokens: 1024
+  include:
+    - language_model.model.layers.*.block_sparse_moe.experts.*.w3
+
+flex_smooth_quant:
+  use_calib_acts: true
+  calib_missing: proxy
+  min_calib_tokens: 8
+  scale_statistic: abs_max
+  search_weight_bits: 8
+  search_step: 0.1
+  max_search_tokens: 1024
+  include:
+    # NormLinear seeds only (not expert w3: that is UpDown / AWQ).
+    - language_model.model.layers.*.block_sparse_moe.shared_experts.up_proj
+    - language_model.model.layers.0.mlp.up_proj
+    - language_model.model.layers.*.block_sparse_moe.routed_expert_up_proj
+    - language_model.model.layers.*.input_layernorm
+    - language_model.model.layers.*.self_attn.q_a_layernorm
+    - language_model.model.layers.*.self_attn.kv_b_proj

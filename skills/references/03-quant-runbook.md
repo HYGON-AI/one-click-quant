@@ -179,6 +179,8 @@ python3 "$QUANT_SKILL/scripts/report_humaneval_delta.py" --baseline-reviews "$BF
 
 | 目录 | 说明 |
 |------|------|
-| `examples/deepseek/` `examples/qwen/` `examples/glm/` `examples/kimi/` | 各族脚本 / README |
+| `examples/deepseek/` `examples/qwen/` `examples/glm/` | 各族脚本 / README |
 | `examples/mimo/` `examples/minimax/` `examples/hy4/` | 同上 |
+| `examples/kimi/kimi-k3/` | [Kimi-K3 权重转换](../../examples/kimi/kimi-k3/README.md) |
+| `examples/kimi/kimi-k31-pro/` | [Kimi-K3.1-Pro 在线量化](../../examples/kimi/kimi-k31-pro/README.md) |
 | `examples/preprocess/` | 预处理说明（若存在） |

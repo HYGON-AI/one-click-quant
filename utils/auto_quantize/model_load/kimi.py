@@ -48,7 +48,7 @@ def _kimi_modeling(path):
         # the checkpoint, and all parameters are validated against its headers.
         if not (path / "modeling_kimi_linear.py").is_file():
             package.__path__.append(str(Path(__file__).resolve().parents[3]
-                                       / "examples/kimi/modeling"))
+                                       / "examples/kimi/kimi-k3/modeling"))
         sys.modules[package_name] = package
     if hasattr(generic, "OutputRecorder"):
         recorder = generic.OutputRecorder

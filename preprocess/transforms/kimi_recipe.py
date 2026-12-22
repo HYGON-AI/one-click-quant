@@ -1,4 +1,4 @@
-"""Deprecated: use ``preprocess.adapters.kimi_k3`` / ``ADAPTER_REGISTRY``.
+"""Deprecated: use ``preprocess.adapters`` / ``ADAPTER_REGISTRY``.
 
 Kept as thin re-exports so older imports keep working.
 """
@@ -7,9 +7,9 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from preprocess.adapters.kimi_k3 import KimiK3Adapter
+from preprocess.adapters.kimi_k31_pro import KimiK31ProAdapter
 
-_adapter = KimiK3Adapter()
+_adapter = KimiK31ProAdapter()
 
 
 def build_ln_fuse_map(cfg: Dict[str, Any], num_layers: Optional[int] = None) -> Dict[str, List[str]]:

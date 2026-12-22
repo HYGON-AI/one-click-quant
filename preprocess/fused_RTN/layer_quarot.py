@@ -43,6 +43,9 @@ class LayerQuaRotSession:
         self.block_size = int(qcfg.get("block_size", 32))
         self.seed = int(qcfg.get("seed", 1234))
         self.fuse_ln = bool(qcfg.get("fuse_ln", True))
+        self.local_only = bool(qcfg.get("local_only", False))
+        if self.local_only:
+            self.fuse_ln = False
         if qcfg.get("max_layers") is not None or qcfg.get("max_experts") is not None:
             raise ValueError(
                 "LayerQuaRotSession: quarot.max_layers/max_experts are not supported "
@@ -55,12 +58,16 @@ class LayerQuaRotSession:
         self.num_experts = num_experts
 
         self._helper = QuaRotTransform()
-        pairs, meta = pp_adapter.build_rotate_pairs(
-            text_config,
-            block_size=self.block_size,
-            num_layers=num_layers,
-            num_experts=num_experts or None,
-        )
+        if self.local_only:
+            if not pp_adapter.build_linear_pairs(text_config):
+                raise ValueError("local QuaRot requires adapter-proven consecutive linear pairs")
+            pairs, meta = [], {}
+        else:
+            pairs, meta = pp_adapter.build_rotate_pairs(
+                text_config, block_size=self.block_size,
+                num_layers=num_layers, num_experts=num_experts or None,
+            )
+        self.rot_meta = meta
         self.pairs: List[Tuple[Dict[str, str], Dict[str, str]]] = pairs
         rots = self._helper._build_rot_tensors(meta, seed=self.seed, cfg=text_config)
         compute = (
@@ -88,6 +95,8 @@ class LayerQuaRotSession:
         """LN-fuse + rotate modules belonging to ``block_idx`` (EP-filtered)."""
         if block_idx >= self.num_layers:
             return 0
+        if self.local_only:
+            return self._helper.apply_local_pairs(weights, ctx)
         if self.fuse_ln:
             self._fuse_layer_norms(weights, ctx, block_idx)
 
@@ -109,6 +118,7 @@ class LayerQuaRotSession:
                         self.rots_compute[rot_key],
                         right=True,
                         device=self.compute_device,
+                        block_size=self._helper._block_size(self.rot_meta, rot_key),
                     )
                 )
             for mod, rot_key in left_map.items():
@@ -127,6 +137,7 @@ class LayerQuaRotSession:
                         self.rots_compute[rot_key],
                         right=False,
                         device=self.compute_device,
+                        block_size=self._helper._block_size(self.rot_meta, rot_key),
                     )
                 )
         logger.info(

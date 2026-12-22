@@ -27,6 +27,7 @@ def apply_layer_flex(
 
         transform_names = flex_transform_names(recipe)
     for name in transform_names:
+        ctx.extras["current_transform"] = name
         cls = TRANSFORM_REGISTRY.get(name)
         if cls is None:
             raise KeyError(f"Unknown flex transform {name!r} for fused layer pass")
@@ -37,3 +38,4 @@ def apply_layer_flex(
             ctx.rank,
         )
         cls().apply(weights, ctx)
+        ctx.extras.setdefault("applied_transforms", []).append(name)

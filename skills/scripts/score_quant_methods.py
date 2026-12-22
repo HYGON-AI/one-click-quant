@@ -239,17 +239,25 @@ def _scan_examples(mt, arch_l, model_name, examples_dir):
     for family, hints in _FAMILY_HINTS.items():
         if not any(h in hay for h in hints):
             continue
-        fam_dir = os.path.join(examples_dir, family)
+        folder = family
+        if family == "kimi":
+            # Keep the two model variants separate and support older flat checkouts.
+            variant = {"kimi_k3": "kimi-k3", "kimi_k31": "kimi-k31-pro"}.get(mt)
+            if variant and os.path.isdir(os.path.join(examples_dir, family, variant)):
+                folder = family + "/" + variant
+        fam_dir = os.path.join(examples_dir, folder)
         if not os.path.isdir(fam_dir):
             continue
         for name in sorted(os.listdir(fam_dir)):
-            if not name.endswith(".py"):
+            if family == "kimi" and name.startswith("test_"):
+                continue
+            if not name.endswith(".py") and not (family == "kimi" and name.endswith(".sh")):
                 continue
             if name.startswith("build_mini") or name.startswith("compare_"):
                 continue
-            stem = name[:-3].lower()
+            stem = os.path.splitext(name)[0].lower()
             overlap = sum(1 for t in tokens if t in stem)
-            rel = "examples/%s/%s" % (family, name)
+            rel = "examples/%s/%s" % (folder, name)
             if overlap >= 1:
                 hits.append((rel, "strong"))
             elif family in hay:
