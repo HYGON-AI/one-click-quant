@@ -14,8 +14,9 @@ Two parallel layouts are supported (chosen by the checkpoint adapter):
 Per bucket (one decoder block, or the global/MTP bucket on rank0):
   1. materialise the logical BF16 tensors (MXFP4/FP8 -> BF16);
   2. QuaRot (LN fuse + Hadamard absorb; empty for Qwen3.8 — HC residual);
-  3. Flex (``flex_awq_ssz`` / ``flex_smooth_quant``, |W| proxy);
-  4. channel-wise RTN for every planned module -> slimquant artifacts
+  3. Flex (``flex_awq_ssz`` / ``flex_smooth_quant``), with optional real
+     calibration samples;
+  4. channel-wise RTN or SSZ for every planned module -> slimquant artifacts
      (rank-3 fused experts are packed per expert row);
   5. everything else is written verbatim (norms, biases, vision, ...);
   6. release the bucket and flush shards by size.
@@ -29,14 +30,18 @@ import gc
 import json
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import torch
 
-from preprocess.fused_RTN import finalize, layer_io, rtn
+from preprocess.calib import (
+    calibration_coverage, merge_calibration_coverage,
+    real_calibration_transforms, require_real_calibration_coverage,
+)
+from preprocess.fused_RTN import finalize, layer_io, resume, rtn
 from preprocess.fused_RTN import recipe as recipe_mod
 from preprocess.fused_RTN import targets
 from preprocess.fused_RTN import verify as verify_mod
@@ -55,8 +60,17 @@ from preprocess.fused_RTN.naming import LayerNaming
 from preprocess.fused_RTN.source import SafetensorsSource
 from preprocess.fused_RTN.stores import DeviceWeightStore, parse_expert_id
 from preprocess.fused_RTN.writer import ShardWriter
+from preprocess.quantization import plan_specs
 
 logger = logging.getLogger(__name__)
+
+
+def _configure_search_context(ctx, ns, rotated):
+    ctx.extras.update(
+        quant_specs=ns._quant_specs, quality_records=ns._quality_records,
+        applied_transforms=["quarot"] if rotated else [],
+        shared_ep=ns._parallel_layout == "expert" and ctx.active_layer is not None,
+    )
 
 
 @dataclass
@@ -188,7 +202,7 @@ def emit_bucket(
     write_shared: bool = True,
     round_scale_bf16: bool = True,
 ) -> Tuple[int, int]:
-    """RTN-pack planned modules and write the rest of the bucket verbatim.
+    """Pack planned modules with their configured RTN/SSZ method.
 
     ``write_shared=False`` (EP peers) keeps only routed-expert tensors: every
     rank materialises and transforms the replicated modules so the expert math
@@ -197,6 +211,7 @@ def emit_bucket(
     """
     quantized = 0
     written = 0
+    specs = plan_specs(plan, round_scale_bf16)
     for module, bits in bits_map.items():
         key = plan.emit_weight_key(module)
         if not store.has(key):
@@ -206,13 +221,15 @@ def emit_bucket(
             store.pop(key)
             continue
         weight = store.get(key)
-        wdtype = str(getattr(plan, "weight_dtype", "int8") or "int8")
-        packed = rtn.pack_slimquant_rtn(
+        spec = specs.get(module)
+        if spec is None:
+            raise ValueError(f"missing QuantSpec for planned module {module}")
+        packed = spec.pack(
             weight,
-            bits,
-            round_scale_bf16=round_scale_bf16,
-            chunk_rows=rtn.chunk_rows_for(weight.shape[-1]),
-            weight_dtype=wdtype,
+            chunk_rows=rtn.chunk_rows_for(
+                weight.shape[-1],
+                budget_bytes=(32 if spec.weight_method == "ssz" else 128) * 1024**2,
+            ),
         )
         writer.add(
             {key: packed["weight"], plan.scale_key(module): packed["weight_scale"]},
@@ -222,7 +239,11 @@ def emit_bucket(
         del packed
         quantized += 1
         if torch.cuda.is_available() and torch.cuda.is_initialized():
-            label = "fp8" if wdtype == "fp8" else f"{bits}-bit"
+            # ``wdtype`` used to be a stale local from the FP8 path.  The
+            # fused RTN packer already has the authoritative per-module
+            # QuantSpec, so derive the diagnostic label from that instead of
+            # referencing an undefined variable after the first packed tensor.
+            label = "fp8" if spec.weight_method == "fp8" else f"{bits}-bit"
             logger.info(
                 "  packed %s (%s): alloc=%.2f GiB",
                 module,
@@ -299,6 +320,7 @@ def write_globals(
     )
     if session is not None:
         session.apply_job_non_layer(store, ctx)
+    _configure_search_context(ctx, ns, session is not None)
     if flex_names and _flex_on_globals(recipe):
         apply_layer_flex(store, ctx, recipe, transform_names=list(flex_names))
 
@@ -323,6 +345,52 @@ def write_globals(
 def _flex_on_globals(recipe: Dict[str, Any]) -> bool:
     fused = recipe.get("fused") if isinstance(recipe.get("fused"), dict) else {}
     return bool(fused.get("flex_on_globals", False))
+
+
+def _recipe_weight_methods(recipe: Dict[str, Any]) -> Dict[int, str]:
+    """Resolve the final weight quantizer by bit width.
+
+    The compact ``weight_quantization`` form is deliberately optional so old
+    recipes retain RTN behavior.  It accepts either ``methods: {4: ssz, 8:
+    rtn}`` or direct ``4:``/``8:`` entries, plus the shorthand
+    ``weight_method: ssz``.
+    """
+    cfg = recipe.get("weight_quantization")
+    if cfg is None:
+        method = recipe.get("weight_method")
+        if method:
+            return {4: str(method).lower(), 8: str(method).lower()}
+        # A two-stage recipe may declare the deployable algorithm next to its
+        # AWQ search. Carry that declaration into the fused pack when the
+        # compact top-level section is absent.
+        awq = recipe.get("flex_awq_ssz") or {}
+        method = awq.get("weight_method")
+        if method:
+            bits = int(awq.get("weight_bits", 4))
+            return {bits: str(method).lower()}
+        return {}
+    if isinstance(cfg, str):
+        return {4: cfg.lower(), 8: cfg.lower()}
+    if not isinstance(cfg, dict):
+        raise ValueError("recipe.weight_quantization must be a mapping or string")
+    raw = cfg.get("methods", cfg)
+    if isinstance(raw, str):
+        return {4: raw.lower(), 8: raw.lower()}
+    if not isinstance(raw, dict):
+        raise ValueError("recipe.weight_quantization.methods must be a mapping")
+    out = {}
+    for bits, method in raw.items():
+        if str(bits) not in ("4", "8"):
+            continue
+        out[int(bits)] = str(method).lower()
+    return out
+
+
+def _recipe_ssz_step(recipe: Dict[str, Any]) -> int:
+    cfg = recipe.get("weight_quantization")
+    if isinstance(cfg, dict) and cfg.get("ssz_step") is not None:
+        return int(cfg["ssz_step"])
+    return int((recipe.get("flex_awq_ssz") or {}).get("ssz_step", 10))
 
 
 # ---------------------------------------------------------------------------
@@ -459,12 +527,12 @@ def _run_layer_group(
         logger.warning("layer %s: materialised 0 tensors", block_idx)
         return 0, 0
 
-    host_bytes = sum(t.numel() * t.element_size() for t in tensors.values())
+    materialized_bytes = sum(t.numel() * t.element_size() for t in tensors.values())
     logger.info(
-        "layer %s: materialised %s tensors (%.2f GiB host)",
+        "layer %s: materialised %s tensors (%.2f GiB)",
         block_idx,
         len(tensors),
-        host_bytes / 1024**3,
+        materialized_bytes / 1024**3,
     )
     store = DeviceWeightStore(tensors, runtime.device)
     del tensors
@@ -477,7 +545,7 @@ def _run_layer_group(
         pp_adapter=adapter,
         rank=runtime.rank,
         world_size=runtime.world_size,
-        expert_range=expert_range or (0, 0),
+        expert_range=expert_range or (0, int(text_config.get("num_experts") or 0)),
         active_layer=block_idx,
         layer_ids={block_idx},
         naming=naming,
@@ -486,6 +554,7 @@ def _run_layer_group(
     )
     if session is not None:
         session.apply_layer(store, ctx, block_idx)
+    _configure_search_context(ctx, ns, session is not None)
     if flex_names:
         apply_layer_flex(store, ctx, recipe, transform_names=list(flex_names))
 
@@ -516,8 +585,36 @@ def _run_layer_group(
 # main
 # ---------------------------------------------------------------------------
 def run_fused(ns: SimpleNamespace) -> None:
+    resumable = bool(getattr(ns, "resume", False))
+    recipe_mod.assert_save_dir_policy(
+        ns.save_dir, model_dir=ns.model, overwrite=bool(ns.overwrite_save_dir), resume=resumable,
+    )
+    if resumable and not ns.dry_run and recipe_mod.is_global_rank0():
+        with resume.output_lock(Path(ns.save_dir)):
+            return _run_fused(ns, resumable)
+    return _run_fused(ns, resumable)
+
+
+def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
+    if getattr(ns, "quant_plan_out", None) and not ns.dry_run:
+        raise ValueError("--quant-plan-out requires --dry-run")
     recipe = recipe_mod.load_recipe(ns.preprocess_recipe)
+    if getattr(ns, "no_quarot", False):
+        recipe["transforms"] = [n for n in recipe_mod.transform_names(recipe) if n != "quarot"]
+        recipe.pop("quarot", None)
+    from preprocess.fused_RTN import online
+    from preprocess.online.distributed import coordinated
+    automatic_calibration = online.configure(ns, recipe)
     transform_names = recipe_mod.validate_recipe(recipe)
+    track_real_acts = bool(real_calibration_transforms(recipe, transform_names))
+    if not ns.dry_run:
+        from preprocess.calib import require_calibration_source
+
+        require_calibration_source(
+            recipe, transform_names,
+            has_source=automatic_calibration or bool(getattr(ns, "act_stats", None)),
+            source_options="--calib-data or --act-stats with real activation samples",
+        )
     recipe_mod.assert_tp_one(getattr(ns, "tp_size", 1))
 
     ensure_moe_quant_on_path()
@@ -530,9 +627,6 @@ def run_fused(ns: SimpleNamespace) -> None:
     if num_layers <= 0:
         raise ValueError("text_config.num_hidden_layers is missing/invalid")
 
-    recipe_mod.assert_save_dir_policy(
-        ns.save_dir, model_dir=model_dir, overwrite=bool(ns.overwrite_save_dir)
-    )
     runtime = init_runtime(ns)
 
     source = SafetensorsSource(model_dir)
@@ -541,6 +635,8 @@ def run_fused(ns: SimpleNamespace) -> None:
 
     config = load_checkpoint_config(model_dir)
     ckpt_adapter = resolve_checkpoint_adapter(config, model_dir=model_dir)
+    if automatic_calibration and ns.calib_model_code and hasattr(ckpt_adapter, "set_runtime_code"):
+        ckpt_adapter.set_runtime_code(ns.calib_model_code)
     # ``pack_bridge`` writes the pack with ``prepare_config(config, 1)``: EP only
     # slices routed experts during quantisation, it is not recorded in the
     # checkpoint metadata (the reference slimquant packs also say ep_size=1).
@@ -582,6 +678,12 @@ def run_fused(ns: SimpleNamespace) -> None:
         weight_dtype=weight_dtype,
         leaves=leaves,
         leaf_patterns=leaf_patterns,
+        weight_methods=_recipe_weight_methods(recipe),
+        ssz_step=_recipe_ssz_step(recipe),
+        protected_rules=(
+            list(getattr(model_policy, "protected_module_rules", ()))
+            + list(getattr(ns, "protect", None) or [])
+        ),
     )
     if not plan.bits:
         raise ValueError(
@@ -618,6 +720,14 @@ def run_fused(ns: SimpleNamespace) -> None:
         logger.info("  %s-bit examples: %s", bits, sample)
 
     if ns.dry_run:
+        if getattr(ns, "quant_plan_out", None):
+            output = Path(ns.quant_plan_out).resolve()
+            if Path(model_dir).resolve() in output.parents:
+                raise ValueError("quant-plan-out must be outside the source checkpoint")
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(json.dumps({"quant_specs": {
+                m: asdict(s) for m, s in plan_specs(plan, round_scale_bf16).items()
+            }}, indent=2) + "\n")
         print(json.dumps(
             {
                 "quantized_modules": len(plan.bits),
@@ -632,6 +742,8 @@ def run_fused(ns: SimpleNamespace) -> None:
                 "quantized_module_names": sorted(plan.bits),
                 **model_metadata,
                 "transforms": transform_names,
+                "online_calibration": automatic_calibration,
+                "quant_specs": {m: asdict(s) for m, s in plan_specs(plan, round_scale_bf16).items()},
                 "compression_config": planned_qconfig,
                 "examples": {str(b): sorted(m for m, x in plan.bits.items() if x == b)[:10]
                              for b in sorted(set(plan.bits.values()))},
@@ -640,24 +752,79 @@ def run_fused(ns: SimpleNamespace) -> None:
         ))
         return
 
-    from preprocess.calib import load_act_stats
+    from preprocess.calib import has_activation_samples, load_act_stats, require_calibration_source
 
     ns._act_stats = load_act_stats(getattr(ns, "act_stats", None))
-    dist_utils = _dist_utils_shim()
-    if runtime.world_size > 1:
-        dist_utils.barrier()
-    recipe_mod.prepare_save_dir(
-        ns.save_dir, model_dir=model_dir, overwrite=bool(ns.overwrite_save_dir)
+    require_calibration_source(
+        recipe, transform_names,
+        has_source=automatic_calibration or has_activation_samples(ns._act_stats),
+        source_options="--calib-data or --act-stats with real activation samples",
     )
-    if runtime.world_size > 1:
-        dist_utils.barrier()
-
+    ns._quant_specs = plan_specs(plan, round_scale_bf16)
+    if automatic_calibration:
+        from preprocess.quantization import specs_digest
+        ns._quant_specs_hash = specs_digest(ns._quant_specs)
+    ns._quality_records = []
+    dist_utils = _dist_utils_shim()
     layout = resolve_layout(
         adapter=ckpt_adapter,
         world_size=runtime.world_size,
         num_experts=num_experts,
         requested=str(getattr(ns, "ep_layout", "auto") or "auto"),
     )
+    ns._parallel_layout = layout
+    execution_adapter = samples = None
+    if automatic_calibration:
+        from preprocess.adapters import resolve_adapter_name
+        ns._preprocess_adapter_name = resolve_adapter_name(recipe)
+        execution_adapter, samples = online.prepare(
+            ns, raw_config=raw_cfg, layout=layout, runtime=runtime,
+            expert_range=expert_range_for(num_experts, runtime.world_size, runtime.rank)
+            if layout == "expert" else None, specs=ns._quant_specs)
+    root = Path(ns.save_dir)
+    if runtime.world_size > 1:
+        dist_utils.barrier()
+    already_complete = False
+    if resumable:
+        def start_resume():
+            if runtime.rank != 0:
+                return
+            return resume.start(root, resume.signature(
+                ns, recipe, plan, weight_map, runtime.world_size, layout, round_scale_bf16,
+            ))
+        # Only rank zero reads the job state under the lock. All ranks must
+        # take the same branch even when filesystem metadata is cached.
+        complete = coordinated("start-resume", start_resume)
+        already_complete = gather_objects(complete, dist_utils)[0]
+    else:
+        def prepare_output():
+            recipe_mod.prepare_save_dir(ns.save_dir, model_dir=model_dir, overwrite=bool(ns.overwrite_save_dir))
+        if automatic_calibration:
+            coordinated("prepare-output", prepare_output)
+        else:
+            prepare_output()
+    if runtime.world_size > 1:
+        dist_utils.barrier()
+    if already_complete:
+        def verify_complete():
+            if runtime.rank != 0:
+                return
+            if ns.verify:
+                verify_mod.verify_packed(
+                    root, require_quant_method=planned_qconfig["quant_method"],
+                    expect_weight_dtype=plan.weight_dtype,
+                    quantized_modules=set(plan.bits) if not ns.max_layers else None,
+                    source_keys=all_logical if not ns.max_layers else None,
+                    quantized_weight_keys=plan.weight_key,
+                )
+            resume.finish(root, runtime.world_size)
+            logger.info("fused_RTN already complete -> %s", root)
+        coordinated("verify-complete", verify_complete)
+        if runtime.world_size > 1:
+            torch.distributed.barrier()
+            torch.distributed.destroy_process_group()
+        return
+
     expert_range: Optional[Tuple[int, int]] = None
     if layout == "expert":
         expert_range = expert_range_for(num_experts, runtime.world_size, runtime.rank)
@@ -678,7 +845,7 @@ def run_fused(ns: SimpleNamespace) -> None:
     logger.info("preprocess adapter: %s", pp_adapter.name)
 
     flex_names = recipe_mod.flex_transform_names(recipe)
-    want_quarot = "quarot" in transform_names and not bool(getattr(ns, "no_quarot", False))
+    want_quarot = "quarot" in transform_names
     session: Optional[LayerQuaRotSession] = None
     if want_quarot:
         session = LayerQuaRotSession(
@@ -702,7 +869,7 @@ def run_fused(ns: SimpleNamespace) -> None:
 
     pack_out = (
         Path(ns.save_dir) / f"rank_{runtime.rank}"
-        if runtime.world_size > 1
+        if runtime.world_size > 1 or resumable
         else Path(ns.save_dir)
     )
     writer = ShardWriter(pack_out, max_shard_bytes=int(ns.max_shard_size_mb) * 1024**2)
@@ -711,6 +878,7 @@ def run_fused(ns: SimpleNamespace) -> None:
         weight_map=weight_map,
         mq_adapter=ckpt_adapter,
         dtype=getattr(torch, ns.dtype),
+        device=runtime.device,
     )
 
     max_layers = int(ns.max_layers) if int(ns.max_layers or 0) > 0 else num_layers
@@ -726,10 +894,26 @@ def run_fused(ns: SimpleNamespace) -> None:
     size_cache: Dict[str, int] = {}
     layer_budget_bytes = int(float(getattr(ns, "layer_budget_gb", 24.0)) * 1024**3)
     phase_err: Optional[Exception] = None
-    local_quantized = 0
+    progress = None
+    if resumable:
+        progress = resume.restore_rank_progress(
+            writer, plan, require_coverage=track_real_acts and not automatic_calibration,
+        )
+    prior_coverage = progress.calibration_coverage if progress else None
+    calibration = None
+    if automatic_calibration:
+        if progress:
+            boundaries = gather_objects([i for i in progress.done if isinstance(i, int)], dist_utils)
+            if any(b != boundaries[0] for b in boundaries):
+                raise ValueError("EP online resume boundaries differ across ranks; restart in a clean output directory")
+        calibration = coordinated("initialize-online-calibration", lambda: online.create_engine(
+            ns, execution_adapter, samples, loader, runtime, progress))
+    local_quantized = len(writer.layer_bits)
     try:
-        if runtime.rank == 0:
-            local_quantized += write_globals(
+        def emit_globals():
+            if runtime.rank != 0 or (progress and "globals" in progress.done):
+                return 0
+            count = write_globals(
                 ns=ns,
                 loader=loader,
                 adapter=pp_adapter,
@@ -745,8 +929,20 @@ def run_fused(ns: SimpleNamespace) -> None:
                 global_keys=global_keys,
                 round_scale_bf16=round_scale_bf16,
             )
+            if progress:
+                if track_real_acts and not automatic_calibration:
+                    current = calibration_coverage(ns._quality_records, recipe, transform_names)
+                    progress.commit("globals", coverage=merge_calibration_coverage(prior_coverage, current))
+                else:
+                    progress.commit("globals")
+            return count
+        local_quantized += coordinated("write-globals", emit_globals) if automatic_calibration else emit_globals()
         for block_idx in my_layers:
-            q, _ = run_layer(
+            if progress and block_idx in progress.done:
+                continue
+            layer_runner = online.run_layer if automatic_calibration else run_layer
+            q, _ = layer_runner(
+                **({"engine": calibration} if automatic_calibration else {}),
                 ns=ns,
                 runtime=runtime,
                 loader=loader,
@@ -771,6 +967,15 @@ def run_fused(ns: SimpleNamespace) -> None:
                 model_policy=model_policy,
             )
             local_quantized += q
+            if progress:
+                if automatic_calibration:
+                    coordinated("commit-calibration-layer", lambda: progress.commit(
+                        block_idx, calibration=calibration.state_dict()))
+                elif track_real_acts:
+                    current = calibration_coverage(ns._quality_records, recipe, transform_names)
+                    progress.commit(block_idx, coverage=merge_calibration_coverage(prior_coverage, current))
+                else:
+                    progress.commit(block_idx)
         writer.flush()
         logger.info(
             "rank %s: packed %s local modules -> %s",
@@ -796,6 +1001,18 @@ def run_fused(ns: SimpleNamespace) -> None:
     finalize.dump_rank_weight_map(writer)
     local_bits = dict(writer.layer_bits)
     gathered_bits = gather_objects(local_bits, dist_utils)
+    gathered_quality = gather_objects(ns._quality_records, dist_utils)
+    gathered_calibration = gather_objects(calibration.records, dist_utils) if calibration else None
+    if track_real_acts:
+        if calibration:
+            local_searches = [search for layer in calibration.records for search in layer.get("searches", [])]
+            local_coverage = calibration_coverage(local_searches, recipe, transform_names)
+        elif progress:
+            local_coverage = progress.calibration_coverage or {}
+        else:
+            local_coverage = calibration_coverage(ns._quality_records, recipe, transform_names)
+        all_coverage = gather_objects(local_coverage, dist_utils)
+        require_real_calibration_coverage(merge_calibration_coverage(*all_coverage))
     layer_bits: Dict[str, int] = {}
     for part in gathered_bits:
         for mod, bits in (part or {}).items():
@@ -804,7 +1021,7 @@ def run_fused(ns: SimpleNamespace) -> None:
                 raise ValueError(f"layer_bits conflict for {mod}: {prev} vs {bits}")
             layer_bits[mod] = int(bits)
 
-    del writer
+    del writer, progress
     gc.collect()
 
     # -- rank0: merge + metadata + verify ----------------------------------
@@ -821,7 +1038,7 @@ def run_fused(ns: SimpleNamespace) -> None:
                     num_layers,
                 )
             weight_map_out = finalize.merge_ranks(
-                ns.save_dir, world_size=runtime.world_size
+                ns.save_dir, world_size=runtime.world_size, resumable=resumable
             )
             finalize.write_index(ns.save_dir, weight_map_out)
             qconfig = planned_qconfig
@@ -845,6 +1062,14 @@ def run_fused(ns: SimpleNamespace) -> None:
                 ),
                 config_hook=getattr(ckpt_adapter, "adjust_config", None),
             )
+            # The compression section may be added or rewritten, but the
+            # runtime model class must remain the one used by the source
+            # checkpoint.  This catches accidental packing from a converted
+            # qwen4_exp staging copy when the requested source is qwen4_moe.
+            output_cfg = json.loads(
+                (Path(ns.save_dir) / "config.json").read_text(encoding="utf-8")
+            )
+            finalize.assert_core_config_identity(raw_cfg, output_cfg)
             finalize.write_manifest(
                 save_dir=ns.save_dir,
                 plan=plan,
@@ -858,13 +1083,26 @@ def run_fused(ns: SimpleNamespace) -> None:
                     "parallel_layout": layout,
                     "expert_split": expert_range is not None,
                     "round_scale_bf16": round_scale_bf16,
+                    "source_config_identity": finalize.core_config_identity(raw_cfg),
+                    "weight_methods": dict(plan.weight_methods),
+                    "ssz_steps": dict(plan.ssz_steps),
                     "config_section": getattr(ckpt_adapter, "quant_config_section", "quantization_config"),
                     **model_metadata,
                     "preprocess_recipe": str(ns.preprocess_recipe),
                     "transforms": transform_names,
                     "act_stats": getattr(ns, "act_stats", None),
+                    **({"online_calibration": ns._calibration_identity} if automatic_calibration else {}),
                 },
             )
+            (Path(ns.save_dir) / "preprocess_quality.json").write_text(json.dumps({
+                "search_version": 3,
+                "quantizer": "rtn_or_ssz",
+                "records": [record for part in gathered_quality for record in part],
+                "resumed": bool(resumable),
+                "scope": "searches executed in this invocation; not end-to-end task accuracy",
+            }, indent=2) + "\n")
+            if automatic_calibration:
+                online.write_report(Path(ns.save_dir), gathered_calibration)
             if ns.verify:
                 verify_keys = all_logical
                 if max_layers < num_layers:
@@ -889,6 +1127,8 @@ def run_fused(ns: SimpleNamespace) -> None:
                     },
                     expect_weight_dtype=plan.weight_dtype,
                 )
+            if resumable:
+                resume.finish(root, runtime.world_size)
             logger.info("fused_RTN packed OK -> %s", ns.save_dir)
     except Exception as e:  # noqa: BLE001
         logger.exception("rank %s: finalize phase failed", runtime.rank)

@@ -1,6 +1,6 @@
 # 阶段2 模型准备
 
-> **权威来源**：各 `examples/*/build_mini_*.py` 与 `tools/model_xray.py` 的 `--help`；参数以当次 `--help` 为准。
+> **权威来源**为 `examples/` 下各层目录中的 `build_mini_*.py` 与 `tools/model_xray.py` 的 `--help` 输出。
 > 本文只写判断顺序、关键 flag 与门禁。
 >
 > **尚未选定量化路径时**：先走 [00-new-model-playbook.md](00-new-model-playbook.md)
@@ -35,7 +35,7 @@ python3 tools/model_xray.py --input_dir <模型目录> --output_dir <输出目�
 |---|---|---|
 | 有 `weight_scale_inv` | block FP8（如 DeepSeek 官方） | 先解包到 BF16 |
 | 有 `weight_packed` + `weight_shape` + `weight_scale`，`weight_packed` 是 **int32**，`weight_scale` 是 **bf16** | compressed-tensors WNA16 pack-quantized（MoE-Quant / W4A16） | 解量化或 `--keep-quant` |
-| 有 `weight_packed` + `weight_scale`，且 `weight_scale` 是 **uint8** | MXFP4（E8M0 指数，group_size=32） | 解包；Kimi 可用 `build_mini_kimi_k3.py --src-format mxfp4` |
+| 有 `weight_packed` + `weight_scale`，且 `weight_scale` 是 **uint8** | MXFP4（E8M0 指数，group_size=32） | Kimi-K3 可用 `python3 examples/kimi/kimi-k3/build_mini_kimi_k3.py --src-format mxfp4` 解包 |
 | 有 `...experts.gate_up_proj` / `...experts.down_proj` 3D 键，dtype **int8** + 同名 `weight_scale` float32 | 已量化的 fused 形态 | 已是成品，不得当作源模型再次量化 |
 | 有 `quantization_config` / `compression_config`，权重是 int8 / fp8 | 已量化（llmcompressor / MoE-Quant / examples 等） | 同上 |
 | dtype 全 bf16/fp16，无 scale | 浮点权重 | 可直接量化 |
@@ -57,8 +57,9 @@ python3 tools/model_xray.py --input_dir <模型目录> --output_dir <输出目�
 | 源格式 | 机制 | 落点 |
 |---|---|---|
 | DeepSeek block FP8 | recipe 中 `unpack_fp8`（**默认就是 `true`**，设 `false` 才关闭），多卡解包到 `{save-dir}.bf16_staging`，分片 1:1 | `preprocess/unpack/fp8.py` |
-| 已量化 W4A16 | `build_mini_*` 可识别 `--src-format w4a16` | `examples/*/build_mini_*.py` |
-| 已量化 MXFP4 | 一次性转换脚本，直接读 safetensors 重打包 | `examples/kimi/kimi_k3_mxfp4_to_int4.py` |
+| 已量化 W4A16 | `build_mini_*` 可识别 `--src-format w4a16` | `examples/` 下的 `build_mini_*.py` |
+| Kimi-K3 MXFP4 | 一次性转换脚本，直接读 safetensors 重打包 | `examples/kimi/kimi-k3/kimi_k3_mxfp4_to_int4.py` |
+| Kimi-K3.1-Pro MXFP4 | 在线校准并打包为 SlimQuant W4A8 | `examples/kimi/kimi-k31-pro/run_kimi-k31-pro.sh` |
 
 - `unpack_fp8_gpus` 可覆盖解包卡数（默认跟随 `--preprocess-gpus`）。
 - 极小冒烟若 recipe 支持 `unpack_fp8_inline: true`，可在 adapter 内原地解包（是否支持以该 recipe 为准）。
@@ -69,7 +70,7 @@ python3 tools/model_xray.py --input_dir <模型目录> --output_dir <输出目�
 ## 步骤 3：构建减层 mini
 
 ```bash
-ls examples/*/build_mini_*.py    # 脚本清单以实际为准
+find examples -type f -name 'build_mini_*.py' | sort
 python3 <脚本> --help            # -e 等默认值因脚本而异
 ```
 
@@ -80,7 +81,7 @@ python3 <脚本> --help            # -e 等默认值因脚本而异
 | `examples/qwen/build_mini_qwen3_8.py` | 该脚本服务的 Qwen MoE 变体 | 见 `--help` |
 | `examples/deepseek/build_mini_deepseek_v3.py` | DeepSeek-V3 类 | 见 `--help` |
 | `examples/glm/build_mini_glm5_3.py` | GLM 类 | 见 `--help` |
-| `examples/kimi/build_mini_kimi_k3.py` | Kimi 类 | 见 `--help` |
+| `examples/kimi/kimi-k3/build_mini_kimi_k3.py` | Kimi-K3 | 见 `--help` |
 
 公共参数：
 

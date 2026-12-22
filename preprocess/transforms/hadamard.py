@@ -41,10 +41,12 @@ def random_hadamard_matrix(size: int, dtype: torch.dtype, device: torch.device, 
     Power-of-two sizes use Walsh-Hadamard with random sign flips.
     Other sizes fall back to a seeded QR orthogonal matrix (still valid QuaRot).
     """
-    torch.manual_seed(seed)
+    if size <= 0:
+        raise ValueError("rotation size must be positive")
     if _is_pow2(size):
         had = _walsh_matrix(size, dtype=torch.float64, device=device)
-        signs = torch.randint(0, 2, (size,), device=device) * 2 - 1
+        generator = torch.Generator(device=device).manual_seed(seed)
+        signs = torch.randint(0, 2, (size,), generator=generator, device=device) * 2 - 1
         rot = had * signs.to(had).unsqueeze(0)
         rot = rot / (size ** 0.5)
         return rot.to(dtype=dtype)
@@ -59,6 +61,8 @@ def random_hadamard_matrix_block(
     device: Optional[torch.device] = None,
     seed: int = 1234,
 ) -> torch.Tensor:
+    if stride <= 0 or in_channel <= 0 or in_channel % stride:
+        raise ValueError("rotation block size must divide the channel dimension")
     if device is None:
         device = torch.device("cpu")
     h_stride = random_hadamard_matrix(stride, dtype, device, seed=seed)
@@ -83,6 +87,8 @@ def create_rot(
     dtype: torch.dtype = torch.float32,
     device: Optional[torch.device] = None,
 ) -> torch.Tensor:
+    if size <= 0 or (block_size != -1 and (not _is_pow2(block_size) or size % block_size)):
+        raise ValueError("block_size must be -1 or a power of two dividing rotation size")
     # Build on CPU for deterministic QR / smaller peak VRAM; caller may .to(cuda).
     build = torch.device("cpu")
     shift = 16
@@ -122,6 +128,7 @@ def rotate_weight(
     rot: torch.Tensor,
     right_rotate: bool = True,
     device: Optional[torch.device] = None,
+    block_size: Optional[int] = None,
 ) -> torch.Tensor:
     """Return rotated weight (does not mutate).
 
@@ -140,7 +147,20 @@ def rotate_weight(
     dest = device if device is not None else weight.device
     w = weight.to(device=dest, dtype=torch.float32)
     r = rot.to(device=dest, dtype=torch.float32)
+    if r.dim() != 2 or r.shape[0] != r.shape[1]:
+        raise ValueError("rotation must be a square matrix")
     dim_size = w.shape[-1] if right_rotate else w.shape[-2]
+    if block_size is not None and block_size > 0:
+        # Caller supplies the block layout from its rotation specification.
+        if dim_size % block_size or r.shape[0] % block_size:
+            raise ValueError("rotation block size must divide the rotated dimension")
+        block = r[:block_size, :block_size]
+        if right_rotate:
+            out = torch.matmul(w.reshape(*w.shape[:-1], -1, block_size), block).reshape_as(w)
+        else:
+            view = w.reshape(*w.shape[:-2], -1, block_size, w.shape[-1])
+            out = torch.matmul(block.T, view).reshape_as(w)
+        return out.to(dtype=dtype)
     if dim_size != r.shape[0]:
         if dim_size % r.shape[0] != 0:
             raise ValueError(f"rotate dim {r.shape[0]} must divide weight dim {dim_size}")

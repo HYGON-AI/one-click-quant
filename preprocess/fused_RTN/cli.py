@@ -4,8 +4,10 @@ Fused preprocess -> RTN -> slimquant_w4a8 pack in one streaming pass:
 
     torchrun --nproc-per-node=8 -m preprocess.fused_RTN \\
         --model /path/to/Kimi-K3.1-Pro-for-quant \\
-        --preprocess-recipe recipes/kimi_k31_pro.yaml \\
+        --preprocess-recipe preprocess/recipes/kimi_k31_pro_online.yaml \\
         --save-dir /path/to/pack \\
+        --calib-data /path/to/calibration.jsonl \\
+        --calib-model-code /path/to/kimi-k31-runtime \\
         --bits 4 --activation-bits 8 \\
         --ignore "re:....,re:..." --force_int8 "re:...."
 """
@@ -20,21 +22,16 @@ from typing import List
 from preprocess.fused_RTN.quant_loop import run_fused
 
 
-def _split_rules(values: List[str] | None) -> List[str]:
-    """Accept repeated flags and comma/semicolon separated rule lists."""
-    out: List[str] = []
-    for raw in values or []:
-        for item in str(raw).replace(";", ",").split(","):
-            item = item.strip()
-            if item:
-                out.append(item)
-    seen = set()
-    uniq: List[str] = []
-    for item in out:
-        if item not in seen:
-            seen.add(item)
-            uniq.append(item)
-    return uniq
+class _RuleList(argparse.Action):
+    """Parse repeated, comma- or semicolon-separated rules for all CLI callers."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        rules = list(getattr(namespace, self.dest) or [])
+        for raw in values.replace(";", ",").split(","):
+            item = raw.strip()
+            if item and item not in rules:
+                rules.append(item)
+        setattr(namespace, self.dest, rules)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -56,6 +53,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--act-stats", default=None,
         help="optional torch.save activation cache for Flex use_calib_acts recipes",
     )
+    p.add_argument("--calib-data", help="explicit online calibration: local JSONL, mutually exclusive with --act-stats")
+    p.add_argument("--calib-adapter", help="registered execution adapter; defaults to the preprocess adapter")
+    p.add_argument("--calib-model-code", help="directory containing model-specific runtime code")
+    p.add_argument("--calib-trust-remote-code", action="store_true", help="allow local tokenizer custom code")
+    p.add_argument("--calib-max-samples", type=int, default=32)
+    p.add_argument("--calib-max-length", type=int, default=2048)
+    p.add_argument("--calib-max-tokens", type=int, default=32768,
+                   help="retained input samples per observed module (0 means all retained samples)")
+    p.add_argument("--calib-max-bytes", type=int, default=256 * 1024**2, help="retained sample byte budget per layer stage")
+    p.add_argument("--calib-seed", type=int, default=1234)
+    p.add_argument("--calib-max-nrmse", type=float, help="optional per-batch hidden-output error gate")
     p.add_argument("--dtype", default="bfloat16", help="compute/materialisation dtype")
     p.add_argument(
         "--device",
@@ -97,16 +105,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--ignore",
-        action="append",
+        action=_RuleList,
         default=None,
         help="BF16 module rules (repeatable, comma/semicolon separated, 're:' ok)",
     )
     p.add_argument(
         "--force_int8",
         dest="force_int8",
-        action="append",
+        action=_RuleList,
         default=None,
         help="channel-wise INT8 module rules (repeatable, comma separated)",
+    )
+    p.add_argument(
+        "--protect",
+        action=_RuleList,
+        default=None,
+        help=(
+            "hard BF16 protection rules (repeatable, comma separated); these "
+            "cannot be overridden by --force_int8"
+        ),
     )
     p.add_argument(
         "--weight-dtype",
@@ -157,7 +174,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=4096,
         help="flush a safetensors shard once it reaches this size",
     )
-    p.add_argument(
+    output = p.add_mutually_exclusive_group()
+    output.add_argument(
+        "--resume",
+        action="store_true",
+        help="commit each rank after every layer and resume an identical interrupted run",
+    )
+    output.add_argument(
         "--overwrite-save-dir",
         action="store_true",
         help="clear a non-empty --save-dir before packing",
@@ -179,6 +202,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print the resolved quant plan and exit without packing",
     )
+    p.add_argument("--quant-plan-out", help="write calibration QuantSpec JSON (requires --dry-run)")
     p.add_argument("--log-level", default="INFO")
     return p
 
@@ -191,8 +215,6 @@ def main(argv: List[str] | None = None) -> int:
         stream=sys.stdout,
         force=True,
     )
-    args.ignore = _split_rules(args.ignore)
-    args.force_int8 = _split_rules(args.force_int8)
     if args.max_layers and not args.dry_run:
         logging.getLogger(__name__).warning(
             "--max-layers=%s: the resulting pack is a smoke artifact only",

@@ -61,4 +61,4 @@ Skills 提供从环境准备、模型取证、方法选择、量化执行到产�
 
 第三方源码、第三方组件与数据资产的来源、固定版本、Copyright 和许可证信息，统一登记在 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-`examples/kimi/modeling/modeling_kimi_k3.py` 与 `examples/kimi/modeling/modeling_kimi_linear.py` 使用 **Kimi K3 License**，不适用本仓库的 Apache-2.0 授权。许可证全文见 [LICENSES/Kimi-K3-License.txt](LICENSES/Kimi-K3-License.txt)，适用范围和来源登记见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+`examples/kimi/kimi-k3/modeling/modeling_kimi_k3.py` 与 `examples/kimi/kimi-k3/modeling/modeling_kimi_linear.py` 使用 **Kimi K3 License**，不适用本仓库的 Apache-2.0 授权。许可证全文见 [LICENSES/Kimi-K3-License.txt](LICENSES/Kimi-K3-License.txt)，适用范围和来源登记见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

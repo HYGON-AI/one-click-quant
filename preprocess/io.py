@@ -34,6 +34,16 @@ _DTYPE_NBYTES = {
 }
 
 
+def resolve_disjoint_dirs(
+    model_dir: str | os.PathLike, target_dir: str | os.PathLike, *, label: str = "--save-dir",
+) -> tuple[Path, Path]:
+    """Reject aliases and nested paths before a writer can remove or modify its inputs."""
+    source, target = Path(model_dir).resolve(), Path(target_dir).resolve()
+    if source == target or source in target.parents or target in source.parents:
+        raise ValueError(f"{label} must not overlap --model: {target} and {source}")
+    return source, target
+
+
 def _safetensors_header_nbytes(path: Path) -> int:
     """Sum tensor storage bytes from a safetensors file header (no full load)."""
     with open(path, "rb") as f:
@@ -302,13 +312,7 @@ class WeightStore:
         return [n for n in self.weight_map if substr in n]
 
     def save(self, output_dir: str | os.PathLike, copy_non_weights: bool = True) -> None:
-        out = Path(output_dir).resolve()
-        src_root = self.model_dir.resolve()
-        if out == src_root:
-            raise ValueError(
-                f"Refuse to overwrite model_dir in place: {out}. "
-                "Pass a different --save-dir."
-            )
+        _, out = resolve_disjoint_dirs(self.model_dir, output_dir)
         out.mkdir(parents=True, exist_ok=True)
 
         if copy_non_weights:
@@ -417,10 +421,7 @@ class WeightStore:
         ``/module`` volume together with spill; this path only needs ~1 shard of
         temporary space, then ``rename``s the staging directory into place.
         """
-        out = Path(output_dir).resolve()
-        src = self.model_dir.resolve()
-        if out == src:
-            raise ValueError(f"output_dir must differ from model_dir: {out}")
+        src, out = resolve_disjoint_dirs(self.model_dir, output_dir)
         # Defense in depth: never rmtree a tree that still holds live spill.
         self._relocate_spill_outside(out, preferred_parent=src)
         if out.exists():

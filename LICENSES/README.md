@@ -4,7 +4,7 @@
 
 | 文件 | 适用对象 | 上游来源 | 固定版本 | 校验值 |
 | --- | --- | --- | --- | --- |
-| `Kimi-K3-License.txt` | `examples/kimi/modeling/modeling_kimi_k3.py`、`examples/kimi/modeling/modeling_kimi_linear.py` | https://huggingface.co/moonshotai/Kimi-K3 | revision `f831ab66814297da540d832a5235f8e904f29d06` | SHA256 `20c797ce19af0c17de52c6afb144644768a591c521655f5ebf5712c9850f2887` |
+| `Kimi-K3-License.txt` | `examples/kimi/kimi-k3/modeling/modeling_kimi_k3.py`、`examples/kimi/kimi-k3/modeling/modeling_kimi_linear.py` | https://huggingface.co/moonshotai/Kimi-K3 | revision `f831ab66814297da540d832a5235f8e904f29d06` | SHA256 `20c797ce19af0c17de52c6afb144644768a591c521655f5ebf5712c9850f2887` |
 
 ## 说明
 

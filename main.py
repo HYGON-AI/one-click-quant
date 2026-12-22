@@ -146,7 +146,7 @@ def _parse_args() -> argparse.Namespace:
         "--recipe",
         type=str,
         default=None,
-        help="Preprocess recipe YAML (default: preprocess/recipes/kimi_k3.yaml)",
+        help="Preprocess recipe YAML (default: preprocess/recipes/kimi_k31_pro_online.yaml)",
     )
     p.add_argument(
         "--transforms",

@@ -11,7 +11,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, Optional
 
 import torch
 
@@ -39,6 +39,24 @@ class ShardWriter:
         self.weight_map: Dict[str, str] = {}
         self.layer_bits: Dict[str, int] = {}
         self._shard_idx = 0
+
+    @staticmethod
+    def shard_name(index: int) -> str:
+        return f"shard-{index:05d}.safetensors"
+
+    def restore_shard(self, name: str, keys: Iterable[str], bits: Dict[str, int]) -> None:
+        """Rebuild the local index from a committed header, without loading data."""
+        if self.pending or name != self.shard_name(self._shard_idx + 1):
+            raise ValueError(f"unexpected shard while restoring: {name}")
+        for key in keys:
+            if key in self.weight_map:
+                raise ValueError(f"duplicate key during resume: {key}")
+            self.weight_map[key] = name
+            if key.endswith(".weight_scale"):
+                module = key.removesuffix(".weight_scale")
+                if module in bits:
+                    self.layer_bits[module] = bits[module]
+        self._shard_idx += 1
 
     def add(
         self,
@@ -68,7 +86,7 @@ class ShardWriter:
         if not self.pending:
             return
         self._shard_idx += 1
-        name = f"shard-{self._shard_idx:05d}.safetensors"
+        name = self.shard_name(self._shard_idx)
         tmp = self.out_dir / f"{name}.tmp"
         final = self.out_dir / name
         from safetensors.torch import save_file

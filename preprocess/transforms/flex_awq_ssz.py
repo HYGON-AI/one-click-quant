@@ -1,267 +1,218 @@
-"""Flex AWQ-SSZ scale search + absorb for up-down subgraphs."""
+"""Activation-aware UpDown scaling evaluated with the deployable quantizer."""
 
 from __future__ import annotations
 
-from typing import List, Tuple
-
-import numpy as np
 import torch
 from loguru import logger
 
-from preprocess.fused_RTN.rtn import rtn_channelwise
-from preprocess.io import WeightStore
+from preprocess.calib import select_activations
+from preprocess.quantization import QuantSpec, module_spec
+from preprocess.fused_RTN.rtn import ssz_channelwise
 from preprocess.transforms.absorb import (
-    absorb_fused_gate_up_down,
-    absorb_up_down,
-    as_act_matrix,
-    compute_weight_channel_max,
-    expand_module_globs,
-    make_scales_from_alpha_beta,
-    module_name_from_weight,
-    require_float_weight,
+    absorb_fused_gate_up_down, absorb_up_down, compute_weight_channel_max,
+    absorb_mla_ov, absorb_norm_linear, expand_module_globs, match_include,
+    module_name_from_weight, require_float_weight, scale_last_dim,
 )
 from preprocess.transforms.base import PreprocessContext, PreprocessTransform
-from preprocess.transforms.flex_smooth import _quant_int8_sym
+from preprocess.transforms.subgraph import Subgraph, resolve_subgraphs
+from preprocess.transforms.search import record_search, search_scales
 
 
 @torch.no_grad()
-def fake_quant_weight_ssz(
-    weight: torch.Tensor, step: int = 10, *, bits: int = 4
-) -> torch.Tensor:
-    """SSZ-like per-channel symmetric fake-quant; step=1 uses the RTN absmax grid."""
-    if bits not in (4, 8) or step < 1:
-        raise ValueError("Flex AWQ requires weight_bits 4 or 8 and ssz_step >= 1")
-    if step == 1:
-        # Match the FP32 RTN scale and division order even at half-way ties.
-        codes, scale = rtn_channelwise(weight, bits, round_scale_bf16=False)
-        return codes.float() * scale
-    w = weight.float()
-    absmax = w.abs().amax(dim=1, keepdim=True).clamp(min=1e-8)
-    best = w
-    best_mse = float("inf")
-    for i in range(step):
-        ratio = 0.5 + 0.5 * (i + 1) / step
-        clip = absmax * ratio
-        qmax = float(2 ** (bits - 1) - 1)
-        q = torch.round((w / clip).clamp(-1, 1) * qmax).clamp(-qmax, qmax)
-        rec = q / qmax * clip
-        mse = (rec - w).pow(2).mean().item()
-        if mse < best_mse:
-            best_mse = mse
-            best = rec
-    return best
+def fake_quant_weight_ssz(weight, step=10, *, bits=4):
+    """Compatibility entry for SSZ fake quantisation.
+
+    ``step=1`` historically meant the old RTN compatibility path and remains
+    available for older recipes.  New plans use ``QuantSpec(weight_method=
+    'ssz')`` and therefore always run the iterative algorithm.
+    """
+    if step < 1:
+        raise ValueError("ssz_step must be positive")
+    if int(step) == 1:
+        return QuantSpec(bits=bits).weight(weight)
+    codes, scale = ssz_channelwise(weight, bits, step=int(step), round_scale_bf16=False)
+    return codes.float() * scale
 
 
 @torch.no_grad()
-def search_alpha_awq_ssz(
-    act: torch.Tensor,
-    down_weight: torch.Tensor,
-    search_step: float = 0.1,
-    ssz_step: int = 10,
-    weight_bits: int = 4,
-) -> Tuple[float, float]:
-    """Search alpha (beta=0) on intermediate act × down weight (UpDown subgraph)."""
-    w = down_weight.float()
-    a = as_act_matrix(act)
-    if a.shape[-1] != w.shape[1]:
-        raise ValueError(
-            f"act last dim {a.shape[-1]} != down in_features {w.shape[1]} for AWQ search"
-        )
-    if a.shape[0] > 2048:
-        a = a[torch.randperm(a.shape[0])[:2048]]
-
-    fp = a @ w.T
-    normal = fp.pow(2).mean().sqrt().clamp(min=1e-8)
-
-    best_alpha, best_mse = 0.0, float("inf")
-    w_max = compute_weight_channel_max(w, along="in")
-    a_max = a.abs().amax(dim=0)
-    for alpha in np.round(np.arange(0.0, 1.0 + search_step, search_step), 2):
-        scale = make_scales_from_alpha_beta(a_max, w_max, float(alpha), 0.0)
-        sa = a / scale
-        sw = fake_quant_weight_ssz(w * scale.unsqueeze(0), step=ssz_step, bits=weight_bits)
-        qout = _quant_int8_sym(sa) @ sw.T
-        mse = ((qout - fp).pow(2).mean().sqrt() / normal).item()
-        if mse <= best_mse:
-            best_mse, best_alpha = mse, float(alpha)
-    return best_alpha, best_mse
+def search_alpha_awq_ssz(act, down_weight, search_step=0.1, ssz_step=10, weight_bits=4):
+    if ssz_step < 1:
+        raise ValueError("ssz_step must be positive")
+    result = search_scales(act, [(down_weight, QuantSpec(bits=weight_bits,
+                                                         weight_method="ssz",
+                                                         ssz_step=int(ssz_step)))],
+                           search_step=search_step, awq=True,
+                           candidate_statistic="abs_max", result_statistic="abs_mean",
+                           max_tokens=0)
+    return result.alpha, result.error
 
 
-def _intermediate_act_proxy(down_weight: torch.Tensor) -> torch.Tensor:
-    """Weight-only proxy for intermediate activations: |W_down| column max as [1, K]."""
-    w_max = compute_weight_channel_max(down_weight, along="in")
-    k = down_weight.shape[1]
-    # Match w_max.device: fused DeviceWeightStore keeps weights on CUDA.
-    return torch.ones(1, k, dtype=torch.float32, device=w_max.device) * w_max
+def _intermediate_act_proxy(weight):
+    return compute_weight_channel_max(weight, along="in").unsqueeze(0)
 
 
 class FlexAwqSszTransform(PreprocessTransform):
     name = "flex_awq_ssz"
 
-    def apply(self, weights: WeightStore, ctx: PreprocessContext) -> None:
-        adapter = ctx.require_adapter()
-        cfg = ctx.recipe.get("flex_awq_ssz", {})
-        includes: List[str] = list(cfg.get("include") or [])
-        search_step = float(cfg.get("search_step", 0.1))
-        ssz_step = int(cfg.get("ssz_step", 10))
-        weight_bits = int(cfg.get("weight_bits", 4))
-        use_calib = bool(cfg.get("use_calib_acts", False))
-        if not includes:
-            logger.warning("flex_awq_ssz: empty include; skip")
-            return
-
-        targets = expand_module_globs(weights, includes)
-        targets = [w for w in targets if ctx.owns_module(w)]
-        if not targets:
-            logger.warning("flex_awq_ssz: include matched 0 modules on this rank; skip")
-            return
-        logger.info(
-            "flex_awq_ssz: {} target up-projections (rank={}/{})",
-            len(targets),
-            ctx.rank,
-            ctx.world_size,
-        )
-        if not use_calib or not ctx.act_stats:
-            logger.warning(
-                "flex_awq_ssz: no calib acts — using |W_down| column max as act proxy "
-                "(set use_calib_acts + --act-stats for real activation-aware search)"
-            )
-
-        done = 0
-        for wname in targets:
-            up_mod = module_name_from_weight(wname)
-            down_mod = adapter.resolve_up_down(up_mod)
-            if down_mod is None:
-                logger.warning(
-                    "flex_awq_ssz: adapter {} has no up-down partner for {}; skip",
-                    adapter.name,
-                    up_mod,
+    def calibration_targets(self, weights, ctx):
+        cfg = ctx.recipe.get(self.name, {})
+        kinds = cfg.get("enable_subgraph_type") or ("up-down",)
+        targets = set()
+        for graph in resolve_subgraphs(weights, ctx, cfg, kinds=kinds):
+            if graph.kind == "norm-linear":
+                targets.update(
+                    s for s in graph.targets
+                    if weights.weight_key(s) is not None and ctx.owns_module(s)
                 )
-                continue
-            down_key = weights.weight_key(down_mod)
-            if down_key is None:
-                logger.warning("flex_awq_ssz: missing down weight {}; skip", down_mod)
-                continue
-
-            wu = require_float_weight(weights, wname, "flex_awq_ssz")
-            wd = require_float_weight(weights, down_key, "flex_awq_ssz")
-            if wu.dim() == 3 and wd.dim() == 3:
-                self._apply_fused_experts(
-                    weights,
-                    ctx,
-                    up_mod,
-                    down_mod,
-                    wu,
-                    wd,
-                    search_step=search_step,
-                    ssz_step=ssz_step,
-                    weight_bits=weight_bits,
-                    use_calib=use_calib,
-                )
-                done += 1
-                continue
-
-            if use_calib and down_mod in ctx.act_stats:
-                act = ctx.act_stats[down_mod]
-            elif use_calib and up_mod in ctx.act_stats:
-                act = ctx.act_stats[up_mod]
-                if act.shape[-1] != wd.shape[1]:
-                    logger.warning(
-                        "flex_awq_ssz: act for {} last dim {} != down in {}; using proxy",
-                        up_mod,
-                        act.shape[-1],
-                        wd.shape[1],
-                    )
-                    act = _intermediate_act_proxy(wd)
             else:
-                act = _intermediate_act_proxy(wd)
+                targets.add(graph.search_target)
+        return sorted(targets)
 
-            # Run search on ctx.device when CUDA is available for this rank.
-            if ctx.device.type == "cuda":
-                act_s = act.to(ctx.device)
-                wd_s = wd.to(ctx.device)
+    def apply(self, weights, ctx: PreprocessContext):
+        cfg = ctx.recipe.get(self.name, {})
+        kinds = cfg.get("enable_subgraph_type") or ("up-down",)
+        graphs = resolve_subgraphs(weights, ctx, cfg, kinds=kinds)
+        if not graphs:
+            logger.warning("flex_awq_ssz: no selected subgraphs")
+            return
+        for graph in graphs:
+            if graph.kind == "up-down":
+                self._apply_up_down(weights, ctx, cfg, graph)
             else:
-                act_s, wd_s = act, wd
-            alpha, mse = search_alpha_awq_ssz(
-                act_s, wd_s, search_step=search_step, ssz_step=ssz_step,
-                weight_bits=weight_bits,
-            )
-            a_max = act.float().abs().amax(dim=0) if act.dim() > 1 else act.float().abs()
-            scales = make_scales_from_alpha_beta(
-                a_max.cpu(),
-                compute_weight_channel_max(wd, along="in").cpu(),
-                alpha,
-                0.0,
-            )
-            absorb_up_down(weights, up_mod, down_mod, scales)
-            done += 1
-            if done <= 5 or done % 50 == 0:
-                logger.info("awq_ssz {}→{} alpha={:.2f} mse={:.4f}", up_mod, down_mod, alpha, mse)
-        logger.info("flex_awq_ssz absorbed {} (rank={})", done, ctx.rank)
-        if done == 0:
-            logger.warning("flex_awq_ssz: matched targets but absorbed 0 pairs")
+                self._apply_graph(weights, ctx, cfg, graph)
 
-    def _apply_fused_experts(
-        self,
-        weights: WeightStore,
-        ctx: PreprocessContext,
-        up_mod: str,
-        down_mod: str,
-        wu: torch.Tensor,
-        wd: torch.Tensor,
-        *,
-        search_step: float,
-        ssz_step: int,
-        weight_bits: int,
-        use_calib: bool,
-    ) -> None:
-        """Per-expert AWQ on fused gate_up (up = second half) and down."""
-        n_exp, two_i, _hidden = wu.shape
-        if two_i % 2 != 0:
-            raise ValueError(f"{up_mod}: fused out dim {two_i} is not 2*intermediate")
-        inter = two_i // 2
-        if wd.shape[0] != n_exp or wd.shape[-1] != inter:
+    def _apply_up_down(self, weights, ctx, cfg, graph: Subgraph):
+        up, down = graph.source, graph.search_target
+        up_key, down_key = weights.weight_key(up), weights.weight_key(down)
+        if up_key is None or down_key is None:
+            raise ValueError(f"{up}: missing UpDown dependency {down}")
+        wu = require_float_weight(weights, up_key, self.name)
+        wd = require_float_weight(weights, down_key, self.name)
+        if wu.dim() == wd.dim() == 3:
+            if wu.shape[1] % 2 or wd.shape != (wu.shape[0], wu.shape[2], wu.shape[1] // 2):
+                raise ValueError(f"{up}: incompatible fused gate/up/down layout")
+            scales = []
+            for expert in range(len(wd)):
+                result = self._search(ctx, cfg, down, wd[expert], expert=expert,
+                                      num_experts=len(wd), subgraph=graph)
+                scales.append(torch.ones(wd.shape[-1]) if result is None else result.scales.cpu())
+            absorb_fused_gate_up_down(weights, up, down, torch.stack(scales))
+            return
+        if wu.dim() != 2 or wd.dim() != 2 or wu.shape[0] != wd.shape[-1]:
+            raise ValueError(f"{up}: incompatible UpDown layout")
+        result = self._search(ctx, cfg, down, wd, subgraph=graph)
+        if result is not None:
+            absorb_up_down(weights, up, down, result.scales)
+
+    def _apply_graph(self, weights, ctx, cfg, graph: Subgraph):
+        if graph.kind == "norm-linear":
+            # A shared EP graph keeps remote consumers in ``targets`` for
+            # synchronization, so its first target may not be present on this
+            # rank.  Search using the first locally owned weight.
+            local_targets = [s for s in graph.targets
+                             if weights.weight_key(s) is not None and ctx.owns_module(s)]
+            target = local_targets[0] if local_targets else graph.search_target
+        else:
+            target = graph.search_target
+        key = weights.weight_key(target)
+        if key is None:
+            raise ValueError(f"{graph.kind}: missing target weight {target}")
+        if graph.kind == "norm-linear":
+            consumers = tuple(s for s in graph.targets
+                              if weights.weight_key(s) is not None and ctx.owns_module(s))
+        else:
+            consumers = (target,)
+        weight = require_float_weight(weights, key, self.name)
+        result = self._search(ctx, cfg, target, weight, consumers=consumers, subgraph=graph,
+                              weights_store=weights)
+        if result is None:
+            return
+        if graph.kind == "norm-linear":
+            if not consumers:
+                return
+            absorb_norm_linear(weights, graph.source, consumers, result.scales,
+                               norm_style=ctx.require_adapter().norm_affine())
+        elif graph.kind == "linear-linear":
+            absorb_up_down(weights, graph.source, target, result.scales)
+        elif graph.kind == "ov":
+            absorb_mla_ov(weights, graph.source, target, result.scales,
+                          heads=int(graph.metadata["heads"]),
+                          key_dim=int(graph.metadata["key_dim"]),
+                          value_dim=int(graph.metadata["value_dim"]),
+                          num_key_value_heads=graph.metadata.get("num_key_value_heads"),
+                          group_method=graph.metadata.get("group_method"))
+        elif graph.kind == "non-fusion":
+            self._absorb_nonfusion(weights, ctx, graph, result.scales)
+
+    def _absorb_nonfusion(self, weights, ctx, graph, scales):
+        sink = ctx.extras.get("nonfusion_scale_sink")
+        if sink is None:
             raise ValueError(
-                f"flex_awq_ssz: fused shape {up_mod} {tuple(wu.shape)} vs "
-                f"{down_mod} {tuple(wd.shape)}"
+                "FlexAWQSSZ NonFusion requires ctx.extras['nonfusion_scale_sink']; "
+                "a static checkpoint cannot absorb the inverse runtime input scale"
             )
-        act_all = None
-        if use_calib and down_mod in ctx.act_stats:
-            act_all = ctx.act_stats[down_mod]
-        elif use_calib and up_mod in ctx.act_stats:
-            cand = ctx.act_stats[up_mod]
-            if cand.shape[-1] == inter:
-                act_all = cand
-        scales = torch.empty(n_exp, inter, dtype=torch.float32)
-        alpha_sum = 0.0
-        for e in range(n_exp):
-            down_e = wd[e]
-            if act_all is not None and act_all.shape[0] == n_exp and act_all.shape[-1] == inter:
-                act = act_all[e]
-            else:
-                act = _intermediate_act_proxy(down_e)
-            if ctx.device.type == "cuda":
-                act_s = act.to(ctx.device)
-                wd_s = down_e.to(ctx.device)
-            else:
-                act_s, wd_s = act, down_e
-            alpha, _mse = search_alpha_awq_ssz(
-                act_s, wd_s, search_step=search_step, ssz_step=ssz_step,
-                weight_bits=weight_bits,
-            )
-            a_max = act.float().abs().amax(dim=0) if act.dim() > 1 else act.float().abs()
-            scales[e] = make_scales_from_alpha_beta(
-                a_max.cpu(),
-                compute_weight_channel_max(down_e, along="in").cpu(),
-                alpha,
-                0.0,
-            )
-            alpha_sum += alpha
-        absorb_fused_gate_up_down(weights, up_mod, down_mod, scales)
-        logger.info(
-            "awq_ssz fused {}→{} experts={} mean_alpha={:.2f}",
-            up_mod,
-            down_mod,
-            n_exp,
-            alpha_sum / max(n_exp, 1),
+        for target in graph.targets:
+            key = weights.weight_key(target)
+            if key is None:
+                raise ValueError(f"NonFusion target missing: {target}")
+            weights.set(key, scale_last_dim(require_float_weight(weights, key, self.name), scales))
+        sink(graph, scales.detach().cpu())
+
+    def _search(self, ctx, cfg, down, weight, *, expert=None, num_experts=None,
+                consumers=None, subgraph=None, weights_store=None):
+        act, source = select_activations(
+            ctx, [down], cfg, lambda: _intermediate_act_proxy(weight),
+            expert=expert, num_experts=num_experts,
         )
+        if act is None:
+            record_search(ctx, down, None, source=source, expert=expert)
+            return None
+        default_method = cfg.get("weight_method")
+        if default_method is None:
+            default_method = "ssz" if "ssz_step" in cfg and int(cfg["ssz_step"]) > 1 else "rtn"
+        if consumers is None:
+            consumers = (down,)
+        consumer_specs = []
+        for module in consumers:
+            if module == down and len(consumers) == 1:
+                consumer_weight = weight
+            else:
+                if weights_store is None:
+                    raise ValueError("multi-consumer AWQ search requires a WeightStore")
+                consumer_weight = require_float_weight(
+                    weights_store, weights_store.weight_key(module), self.name
+                )
+            consumer_specs.append((consumer_weight, module_spec(
+                ctx,
+                module,
+                default_bits=int(cfg.get("weight_bits", 4)),
+                default_weight_method=str(default_method).lower(),
+                default_ssz_step=int(cfg.get("ssz_step", 10)),
+            )))
+        reference_awq = getattr(ctx.adapter, "awq_use_scale_statistic", False)
+        default_statistic = "abs_mean" if reference_awq else "abs_max"
+        final_statistic = cfg.get("scale_statistic", cfg.get("act_statistic", default_statistic))
+        cached_stat = ctx.extras.get("activation_statistic")
+        if reference_awq and "search_statistic" not in cfg:
+            # The reference searches on the full calibration statistic, even
+            # when only a subset of tokens is retained for scoring.
+            statistics = dict(statistic=final_statistic, act_max=cached_stat)
+        else:
+            statistics = dict(candidate_statistic=cfg.get("search_statistic", "abs_max"),
+                              result_statistic=final_statistic, result_act_max=cached_stat)
+        result = search_scales(
+            act.to(ctx.device),
+            consumer_specs,
+            awq=True, search_step=float(cfg.get("search_step", 0.1)),
+            keep_first_minimum=getattr(ctx.adapter, "keep_first_search_minimum", False),
+            max_tokens=cfg.get("max_search_tokens", 2048), alpha=cfg.get("alpha"),
+            **statistics,
+        )
+        details = dict(source=source, expert=expert, tokens=act.shape[0])
+        kind = getattr(subgraph, "kind", "up-down")
+        if not reference_awq or kind != "up-down":
+            details["subgraph"] = kind
+        record_search(ctx, down, result, **details)
+        logger.info("AWQ {} alpha={:.2f} error={:.6f} baseline={:.6f}",
+                    down, result.alpha, result.error, result.baseline)
+        return result

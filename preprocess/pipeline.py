@@ -14,7 +14,7 @@ import yaml
 from loguru import logger
 
 from preprocess.adapters import get_adapter, resolve_adapter_name
-from preprocess.io import WeightStore, load_hf_config
+from preprocess.io import WeightStore, load_hf_config, resolve_disjoint_dirs
 from preprocess.transforms import TRANSFORM_REGISTRY
 from preprocess.transforms.base import PreprocessContext
 
@@ -30,12 +30,15 @@ def _maybe_unpack_to_bf16(
     """Stream-unpack packed/quantized HF weights to a BF16 staging dir if needed."""
     staging = str(Path(save_dir).resolve()) + ".bf16_staging"
 
-    if adapter_name in ("kimi_k3", "kimi_k31_pro"):
+    if adapter_name in ("kimi", "kimi_k3", "kimi_k31", "kimi_k31_pro"):
         if not recipe.get("unpack_mxfp4", True):
             return model_dir
-        from preprocess.adapters.kimi_k3 import KimiK3Adapter
+        from preprocess.unpack.mxfp4 import (
+            model_needs_mxfp4_unpack,
+            unpack_mxfp4_checkpoint,
+        )
 
-        if not KimiK3Adapter.model_needs_mxfp4_unpack(model_dir):
+        if not model_needs_mxfp4_unpack(model_dir):
             logger.info("preprocess: no MXFP4 packs under {}; skip staging unpack", model_dir)
             return model_dir
         logger.info(
@@ -43,7 +46,7 @@ def _maybe_unpack_to_bf16(
             model_dir,
             staging,
         )
-        KimiK3Adapter.unpack_mxfp4_checkpoint(model_dir, staging)
+        unpack_mxfp4_checkpoint(model_dir, staging)
         return staging
 
     if adapter_name == "deepseek_v3":
@@ -81,8 +84,30 @@ def _maybe_unpack_kimi_mxfp4(
     )
 
 
+def _is_verified_staging(model_dir: str, source_dir: str, save_dir: str) -> bool:
+    """Only the unpack result selected by this invocation may be moved in place."""
+    current = Path(model_dir).resolve()
+    source = Path(source_dir).resolve()
+    if current == source:
+        return False
+    expected = Path(str(Path(save_dir).resolve()) + ".bf16_staging").resolve()
+    if current != expected:
+        raise ValueError(f"unexpected preprocess staging directory: {current}")
+    for name in ("UNPACK_MXFP4_DONE.json", "UNPACK_FP8_DONE.json"):
+        marker = current / name
+        if not marker.is_file():
+            continue
+        try:
+            payload = json.loads(marker.read_text(encoding="utf-8"))
+            if payload.get("status") == "ok" and Path(payload["source"]).resolve() == source:
+                return True
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    raise ValueError(f"preprocess staging is missing a valid unpack marker: {current}")
+
+
 def _default_recipe_path() -> Path:
-    return Path(__file__).resolve().parent / "recipes" / "kimi_k3.yaml"
+    return Path(__file__).resolve().parent / "recipes" / "kimi_k31_pro_online.yaml"
 
 
 def load_recipe(path: Optional[str | os.PathLike] = None) -> Dict[str, Any]:
@@ -153,25 +178,32 @@ def run_preprocess(
     rank: int = 0,
     world_size: int = 1,
     finalize: bool = True,
+    source_model_dir: Optional[str] = None,
 ) -> "Path | WeightStore":
     """Apply preprocess transforms and optionally write a float checkpoint.
 
     When ``finalize=False`` (multi-GPU workers), returns the mutated
-    ``WeightStore`` without saving; caller dumps dirty tensors.
+    ``WeightStore`` without saving. Workers read the unpacked model but retain
+    ``source_model_dir`` for activation-cache validation and output metadata.
     """
+    source, output = resolve_disjoint_dirs(source_model_dir or model_dir, save_dir)
+    source_model_dir, save_dir = str(source), str(output)
     model_dir = str(Path(model_dir).resolve())
-    save_dir = str(Path(save_dir).resolve())
-    if model_dir == save_dir:
-        raise ValueError(
-            f"Refuse to overwrite model_dir in place: {model_dir}. "
-            "Pass a different --save-dir."
-        )
     recipe = load_recipe(recipe_path)
     tnames = resolve_transforms(transforms, recipe)
+    from preprocess.calib import has_activation_samples, require_calibration_source
+
+    require_calibration_source(
+        recipe, tnames, has_source=has_activation_samples(act_stats),
+        source_options="--act-stats with real activation samples",
+    )
     device = torch.device(device)
 
     config = load_hf_config(model_dir)
     adapter_name = resolve_adapter_name(recipe, config)
+    need_spill = (not finalize) or adapter_name in ("deepseek_v3",)
+    if need_spill:
+        resolve_disjoint_dirs(source, _spill_base(output, create=False), label="preprocess spill directory")
     # Streaming unpack before opening WeightStore for transforms (avoids RAM OOM).
     if finalize and rank == 0 and world_size == 1:
         model_dir = _maybe_unpack_kimi_mxfp4(
@@ -183,7 +215,6 @@ def run_preprocess(
     store = WeightStore(model_dir)
     # MoE (DeepSeek-V3) can dirty 10k+ expert BF16 tensors per rank;
     # spill dirty weights to disk so host OOM-killer does not SIGKILL workers.
-    need_spill = (not finalize) or adapter_name in ("deepseek_v3",)
     if need_spill:
         spill_root = _spill_base(Path(save_dir)) / f"rank{rank}_spill"
         # Cap in-RAM dirty cache tightly: 8 ranks × 32GiB previously approached
@@ -195,9 +226,10 @@ def run_preprocess(
         recipe=recipe,
         device=device,
         adapter=adapter,
-        act_stats=act_stats or {},
+        act_stats=act_stats if act_stats is not None else {},
         extras={
             "save_dir": save_dir,
+            "source_model_dir": source_model_dir,
             "adapter": adapter_name,
             "skip_inline_unpack": True,
         },
@@ -215,18 +247,25 @@ def run_preprocess(
         world_size,
         sorted(layer_ids) if layer_ids is not None else "all",
     )
-    # Adapter-specific prep (Kimi-K3: MXFP4 → BF16) before QuaRot / Flex.
+    # Adapter-specific prep (Kimi-K3.1-Pro: MXFP4 → BF16) before QuaRot / Flex.
     adapter.prepare_weights(store, ctx)
     for name in tnames:
+        ctx.extras["current_transform"] = name
         if name not in TRANSFORM_REGISTRY:
             raise ValueError(f"Unknown transform '{name}'. Available: {sorted(TRANSFORM_REGISTRY)}")
         cls = TRANSFORM_REGISTRY[name]
         logger.info("running transform: {} (rank={})", name, rank)
         cls().apply(store, ctx)
+        ctx.extras.setdefault("applied_transforms", []).append(name)
 
+    from preprocess.calib import calibration_coverage, require_real_calibration_coverage
+
+    coverage = calibration_coverage(ctx.extras.get("quality_records", []), recipe, tnames)
     if not finalize:
+        store.calibration_coverage = coverage
         return store
 
+    require_real_calibration_coverage(coverage)
     Path(save_dir).mkdir(parents=True, exist_ok=True)
     store.save(save_dir, copy_non_weights=True)
     _write_preprocess_meta(
@@ -235,7 +274,7 @@ def run_preprocess(
         adapter_name=adapter_name,
         tnames=tnames,
         recipe_path=recipe_path,
-        model_dir=model_dir,
+        model_dir=source_model_dir,
         gpus=world_size,
     )
     if need_spill:
@@ -278,6 +317,7 @@ def _worker_entry(
     recipe_path: Optional[str],
     transforms: Optional[List[str]],
     act_stats_path: Optional[str],
+    source_model_dir: str,
 ) -> None:
     """One GPU worker: own layers, run transforms, dump dirty tensors."""
     device = torch.device(f"cuda:{rank}" if torch.cuda.is_available() else "cpu")
@@ -306,6 +346,7 @@ def _worker_entry(
         rank=rank,
         world_size=world_size,
         finalize=False,
+        source_model_dir=source_model_dir,
     )
     assert isinstance(store, WeightStore)
     part_dir = _shard_dir(Path(save_dir))
@@ -314,6 +355,7 @@ def _worker_entry(
     # DeepSeek-V3 can exceed host RAM if dirty is materialized at once.
     if store._spill_dir is not None:
         manifest = store.export_spill_manifest()
+        manifest["calibration_coverage"] = store.calibration_coverage
         part_path = part_dir / f"rank{rank}.json"
         part_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         logger.info(
@@ -352,14 +394,8 @@ def run_preprocess_multiprocess(
     """Layer-parallel preprocess across ``gpus`` CUDA devices (not MoE EP)."""
     if gpus < 1:
         raise ValueError(f"gpus must be >= 1, got {gpus}")
-    model_dir = str(Path(model_dir).resolve())
-    save_dir_p = Path(save_dir).resolve()
-    save_dir = str(save_dir_p)
-    if model_dir == save_dir:
-        raise ValueError(
-            f"Refuse to overwrite model_dir in place: {model_dir}. "
-            "Pass a different --save-dir."
-        )
+    source, save_dir_p = resolve_disjoint_dirs(model_dir, save_dir)
+    model_dir, save_dir = str(source), str(save_dir_p)
     if gpus == 1:
         from preprocess.calib import load_act_stats
 
@@ -373,6 +409,7 @@ def run_preprocess_multiprocess(
             finalize=True,
         )
 
+    resolve_disjoint_dirs(source, _spill_base(save_dir_p, create=False), label="preprocess spill directory")
     if not torch.cuda.is_available():
         raise RuntimeError("--preprocess-gpus > 1 requires CUDA")
     if torch.cuda.device_count() < gpus:
@@ -381,20 +418,30 @@ def run_preprocess_multiprocess(
             f"{torch.cuda.device_count()} CUDA device(s) visible"
         )
 
+    recipe = load_recipe(recipe_path)
+    tnames = resolve_transforms(transforms, recipe)
+    from preprocess.calib import require_calibration_source, validate_act_stats_source
+
+    require_calibration_source(
+        recipe, tnames, has_source=bool(act_stats_path),
+        source_options="--act-stats with real activation samples",
+    )
+    validate_act_stats_source(act_stats_path, recipe, tnames)
     save_dir_p.mkdir(parents=True, exist_ok=True)
     shard_dir = _shard_dir(save_dir_p)
     if shard_dir.exists():
         shutil.rmtree(shard_dir)
     shard_dir.mkdir(parents=True, exist_ok=True)
 
-    recipe = load_recipe(recipe_path)
     config = load_hf_config(model_dir)
     adapter_name = resolve_adapter_name(recipe, config)
     # Unpack once in the parent process before spawning GPU transform workers.
     # DeepSeek FP8 unpack itself can use the same GPU count (1:1 shard files).
+    source_model_dir = model_dir
     model_dir = _maybe_unpack_kimi_mxfp4(
         model_dir, save_dir, recipe, adapter_name, num_gpus=gpus
     )
+    is_staging = _is_verified_staging(model_dir, source_model_dir, save_dir)
 
     tlist = list(transforms) if transforms else None
     recipe_s = str(recipe_path) if recipe_path else None
@@ -409,11 +456,22 @@ def run_preprocess_multiprocess(
     # spawn workers; each dumps rank{r}.pt then exits
     mp.spawn(
         _worker_entry,
-        args=(gpus, model_dir, save_dir, recipe_s, tlist, act_s),
+        args=(gpus, model_dir, save_dir, recipe_s, tlist, act_s, source_model_dir),
         nprocs=gpus,
         join=True,
     )
 
+    from preprocess.calib import merge_calibration_coverage, require_real_calibration_coverage
+
+    summaries = []
+    for r in range(gpus):
+        path = shard_dir / f"rank{r}.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(manifest.get("calibration_coverage"), dict):
+            raise ValueError(f"missing calibration coverage in preprocess worker manifest: {path}")
+        summaries.append(manifest["calibration_coverage"])
+    coverage = merge_calibration_coverage(*summaries)
+    require_real_calibration_coverage(coverage)
     # Parent merges dirty parts and writes the HF checkpoint.
     recipe = load_recipe(recipe_path)
     tnames = resolve_transforms(tlist, recipe)
@@ -484,10 +542,9 @@ def run_preprocess_multiprocess(
         )
 
     # Staging BF16 (~1.3 TiB) + full copy will not fit on a 3.5 TiB /module.
-    # When model_dir is a *.bf16_staging tree, rewrite dirty shards in-place and
+    # When this run unpacked to its verified staging tree, rewrite dirty shards in-place and
     # rename staging -> save_dir (one volume, ~1 shard of temp space).
     # PREPROCESS_INPLACE_SAVE alone must NOT rewrite a user original checkpoint.
-    is_staging = str(model_dir).endswith(".bf16_staging")
     env_inplace = os.environ.get("PREPROCESS_INPLACE_SAVE", "").strip().lower() in (
         "1",
         "true",
@@ -500,6 +557,7 @@ def run_preprocess_multiprocess(
             "checkpoint. Unpack to staging first, or unset PREPROCESS_INPLACE_SAVE."
         )
     if is_staging:
+        _is_verified_staging(model_dir, source_model_dir, save_dir)
         store.commit_inplace_and_move(save_dir)
         # Rescue spill may have been moved under staging then renamed into save_dir.
         shutil.rmtree(save_dir_p / ".merge_spill_live", ignore_errors=True)
@@ -511,7 +569,7 @@ def run_preprocess_multiprocess(
         adapter_name=adapter_name,
         tnames=tnames,
         recipe_path=recipe_path,
-        model_dir=model_dir,
+        model_dir=source_model_dir,
         gpus=gpus,
     )
     shutil.rmtree(shard_dir, ignore_errors=True)

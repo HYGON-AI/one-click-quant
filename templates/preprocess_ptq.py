@@ -3,15 +3,16 @@
 Usage::
 
     python main.py --alg preprocess \\
-        --model /path/to/Kimi-K3 \\
-        --save-dir /path/to/Kimi-K3-preprocessed \\
-        --recipe preprocess/recipes/kimi_k3.yaml \\
-        --transforms quarot,flex_awq_ssz,flex_smooth_quant \\
+        --model /path/to/Kimi-K3.1-Pro \\
+        --save-dir /path/to/Kimi-K3.1-Pro-preprocessed \\
+        --recipe preprocess/recipes/kimi_k31_pro_online.yaml \\
+        --act-stats /path/to/acts \\
+        --transforms flex_awq_ssz,flex_smooth_quant \\
         --preprocess-gpus 8
 
 Then quantize the float output with any method::
 
-    python main.py --alg slimquant_ptq --model /path/to/Kimi-K3-preprocessed --scheme W4A8 ...
+    python main.py --alg slimquant_ptq --model /path/to/Kimi-K3.1-Pro-preprocessed --scheme W4A8 ...
 """
 
 from __future__ import annotations

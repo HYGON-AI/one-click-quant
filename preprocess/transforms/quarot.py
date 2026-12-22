@@ -32,6 +32,9 @@ class QuaRotTransform(PreprocessTransform):
         fuse_ln = bool(recipe.get("fuse_ln", True))
         max_layers = recipe.get("max_layers")  # optional smoke limit
         max_experts = recipe.get("max_experts")
+        if recipe.get("local_only", False):
+            self.apply_local_pairs(weights, ctx)
+            return
 
         num_layers = int(cfg["num_hidden_layers"])
         if max_layers is not None:
@@ -68,7 +71,8 @@ class QuaRotTransform(PreprocessTransform):
                 if not ctx.owns_module(mod):
                     continue
                 n = self._apply_one(
-                    weights, mod, rots_compute[rot_key], right=True, device=compute_device
+                    weights, mod, rots_compute[rot_key], right=True, device=compute_device,
+                    block_size=self._block_size(meta, rot_key),
                 )
                 applied += int(n)
                 skipped += int(not n)
@@ -83,7 +87,8 @@ class QuaRotTransform(PreprocessTransform):
                 if not ctx.owns_module(mod):
                     continue
                 n = self._apply_one(
-                    weights, mod, rots_compute[rot_key], right=False, device=compute_device
+                    weights, mod, rots_compute[rot_key], right=False, device=compute_device,
+                    block_size=self._block_size(meta, rot_key),
                 )
                 applied += int(n)
                 skipped += int(not n)
@@ -147,6 +152,38 @@ class QuaRotTransform(PreprocessTransform):
             rots["rot_kv_block"] = rots["rot_kv"]
         return rots
 
+    @staticmethod
+    def _block_size(meta, key):
+        spec = meta.get(key, {})
+        return spec.get("block_size") if isinstance(spec, dict) and spec.get("mode") == "hadamard" else None
+
+    def apply_local_pairs(self, weights, ctx):
+        """Offline rotations only between adapter-proven consecutive linears."""
+        cfg = ctx.recipe.get("quarot", {})
+        pairs = ctx.require_adapter().build_linear_pairs(ctx.text_config)
+        if not pairs:
+            raise ValueError("local QuaRot requires adapter-proven consecutive linear pairs")
+        count = 0
+        for src, dst in pairs:
+            if not ctx.owns_module(src):
+                continue
+            sk, dk = weights.weight_key(src), weights.weight_key(dst)
+            if sk is None and dk is None:
+                continue
+            if sk is None or dk is None:
+                raise ValueError(f"local QuaRot missing pair: {src} -> {dst}")
+            a, b = weights.get(sk), weights.get(dk)
+            if (a.dim() != 2 or b.dim() != 2 or a.shape[0] != b.shape[1]
+                    or not a.is_floating_point() or not b.is_floating_point()):
+                raise ValueError(f"local QuaRot incompatible pair: {src} -> {dst}")
+            block_size = int(cfg.get("block_size", 32))
+            rot = create_rot(QuaRotMode.HADAMARD, a.shape[0], block_size=block_size,
+                             seed=int(cfg.get("seed", 1234)))
+            self._apply_one(weights, src, rot, right=False, device=ctx.device, block_size=block_size)
+            self._apply_one(weights, dst, rot, right=True, device=ctx.device, block_size=block_size)
+            count += 2
+        return count
+
     def _apply_one(
         self,
         weights: WeightStore,
@@ -154,6 +191,7 @@ class QuaRotTransform(PreprocessTransform):
         rot: torch.Tensor,
         right: bool,
         device: torch.device | None = None,
+        block_size: int | None = None,
     ) -> bool:
         key = weights.weight_key(module)
         if key is None:
@@ -164,7 +202,7 @@ class QuaRotTransform(PreprocessTransform):
                 f"QuaRot: expected float weight for {key}, got {w.dtype}. "
                 "Dequantize MXFP4/INT packs before preprocess."
             )
-        new_w = rotate_weight(w, rot, right_rotate=right, device=device)
+        new_w = rotate_weight(w, rot, right_rotate=right, device=device, block_size=block_size)
         # WeightStore.set() moves to CPU; drop GPU copy explicitly.
         weights.set(key, new_w.detach())
         del new_w
@@ -221,7 +259,18 @@ class QuaRotTransform(PreprocessTransform):
                     f"QuaRot LN-fuse: expected float norm {ln_key}, got {ln_w.dtype}"
                 )
             fused_here = 0
-            for lin in linears:
+            # Check every local consumer before changing any weight or gamma.
+            local_linears = [lin for lin in linears if ctx.owns_module(lin)]
+            for lin in local_linears:
+                lin_key = weights.weight_key(lin)
+                if lin_key is None:
+                    raise ValueError(f"QuaRot: {ln_mod} missing required consumer {lin}")
+                w = weights.get(lin_key)
+                if w.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+                    raise TypeError(f"QuaRot: nonfloating consumer {lin}")
+                if ln_w.dim() != 1 or w.shape[-1] != ln_w.numel():
+                    raise ValueError(f"QuaRot: incompatible norm-consumer pair {ln_mod} -> {lin}")
+            for lin in local_linears:
                 lin_key = weights.weight_key(lin)
                 if lin_key is None:
                     continue
@@ -230,12 +279,9 @@ class QuaRotTransform(PreprocessTransform):
                     raise TypeError(
                         f"QuaRot LN-fuse: expected float linear {lin_key}, got {w.dtype}"
                     )
-                try:
-                    weights.set(lin_key, fuse_fn(ln_w, w))
-                    fused += 1
-                    fused_here += 1
-                except ValueError as exc:
-                    logger.warning("LN fuse skip {} -> {}: {}", ln_mod, lin, exc)
+                weights.set(lin_key, fuse_fn(ln_w, w))
+                fused += 1
+                fused_here += 1
                 if compute_device.type == "cuda" and fused_here and fused_here % 64 == 0:
                     torch.cuda.empty_cache()
             # Only clear gamma when at least one Linear absorbed it.

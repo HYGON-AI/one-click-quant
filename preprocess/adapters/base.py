@@ -31,6 +31,21 @@ class ModelAdapter(ABC):
         every listed Linear must be scaled together with the Norm.
         """
 
+    def build_norm_linear_map(
+        self,
+        cfg: Dict[str, Any],
+        num_layers: Optional[int] = None,
+    ) -> Dict[str, List[str]]:
+        """Return the NormLinear groups used by Flex SmoothQuant.
+
+        QuaRot and SmoothQuant sometimes have different legal fusion maps.  A
+        model adapter can override this method when a norm feeds an
+        elementwise or hyper connection that must remain unfused for QuaRot
+        but still participates in Smooth search.  The default preserves the
+        historical LN fuse map.
+        """
+        return self.build_ln_fuse_map(cfg, num_layers=num_layers)
+
     @abstractmethod
     def build_rotate_pairs(
         self,
@@ -53,6 +68,14 @@ class ModelAdapter(ABC):
         """
         return None
 
+    def build_linear_pairs(self, cfg: Dict[str, Any]) -> List[Tuple[str, str]]:
+        """Consecutive linears with exactly one reader and no intervening nonlinearity."""
+        return []
+
+    def build_ov_pairs(self, cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """MLA KV→O pairs with explicit per-head key/value dimensions."""
+        return []
+
     def resolve_norm_linear(
         self,
         seed_module: str,
@@ -62,10 +85,10 @@ class ModelAdapter(ABC):
     ) -> Optional[Tuple[str, List[str]]]:
         """Resolve ``(norm, all_linear_consumers)`` for a Flex Smooth seed.
 
-        Default: look up ``build_ln_fuse_map`` (seed may be a Norm or any consumer).
-        Override only if LN-fuse map and Smooth groups must differ.
+        Default: look up ``build_norm_linear_map`` (seed may be a Norm or any
+        consumer). Override only when the adapter needs custom seed logic.
         """
-        ln_map = self.build_ln_fuse_map(cfg, num_layers=num_layers)
+        ln_map = self.build_norm_linear_map(cfg, num_layers=num_layers)
         if seed_module in ln_map:
             return seed_module, list(ln_map[seed_module])
         for norm, consumers in ln_map.items():
@@ -76,7 +99,7 @@ class ModelAdapter(ABC):
     def prepare_weights(self, weights: Any, ctx: Any) -> None:
         """Optional hook before transforms (e.g. MXFP4→BF16 unpack).
 
-        Default: no-op. ``KimiK3Adapter`` unpacks ``weight_packed`` experts.
+        Default: no-op. the Kimi adapter unpacks ``weight_packed`` experts.
         """
         return
 
