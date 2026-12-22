@@ -147,7 +147,7 @@ class CalibratedPreprocessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             model = root / "source"
-            recipe = Path(__file__).resolve().parents[1] / "recipes" / "kimi_k31_pro_online.yaml"
+            recipe = Path(__file__).resolve().parents[1] / "recipes" / "kimi_k31_pro.yaml"
             self.assertFalse(_is_verified_staging(str(root / "original.bf16_staging"),
                                                    str(root / "original.bf16_staging"), str(root / "out")))
             staging = root / "out.bf16_staging"

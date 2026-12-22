@@ -172,7 +172,7 @@ def test_mla_default_norm_and_explicit_kimi_ov_are_exclusive():
     prefix = "model.layers.0.self_attn"
     assert DeepSeekV3Adapter().resolve_norm_linear(f"{prefix}.kv_b_proj", cfg) == (
         f"{prefix}.kv_a_layernorm", [f"{prefix}.kv_b_proj"])
-    recipe_path = Path(__file__).resolve().parents[1] / "recipes" / "kimi_k31_pro_online.yaml"
+    recipe_path = Path(__file__).resolve().parents[1] / "recipes" / "kimi_k31_pro.yaml"
     recipe = yaml.safe_load(recipe_path.read_text())
     ctx = PreprocessContext(model_dir="", config=cfg, recipe=recipe,
                             device=torch.device("cpu"), adapter=KimiK31ProAdapter())

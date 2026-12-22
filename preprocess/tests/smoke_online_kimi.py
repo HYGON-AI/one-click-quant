@@ -78,7 +78,7 @@ def main():
         data.write_text(json.dumps({"input_ids": samples[0]["input_ids"][0].tolist()}) + "\n")
     else:
         data = Path(args.data)
-    recipe = yaml.safe_load(Path("preprocess/recipes/kimi_k31_pro_online.yaml").read_text())
+    recipe = yaml.safe_load(Path("preprocess/recipes/kimi_k31_pro.yaml").read_text())
     if args.local_quarot:
         recipe["transforms"].insert(0, "quarot")
         recipe["quarot"] = {"local_only": True, "block_size": 32, "seed": 1234}

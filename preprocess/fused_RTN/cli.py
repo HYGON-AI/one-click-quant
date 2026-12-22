@@ -4,7 +4,7 @@ Fused preprocess -> RTN -> slimquant_w4a8 pack in one streaming pass:
 
     torchrun --nproc-per-node=8 -m preprocess.fused_RTN \\
         --model /path/to/Kimi-K3.1-Pro-for-quant \\
-        --preprocess-recipe preprocess/recipes/kimi_k31_pro_online.yaml \\
+        --preprocess-recipe preprocess/recipes/kimi_k31_pro.yaml \\
         --save-dir /path/to/pack \\
         --calib-data /path/to/calibration.jsonl \\
         --calib-model-code /path/to/kimi-k31-runtime \\

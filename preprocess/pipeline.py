@@ -107,7 +107,7 @@ def _is_verified_staging(model_dir: str, source_dir: str, save_dir: str) -> bool
 
 
 def _default_recipe_path() -> Path:
-    return Path(__file__).resolve().parent / "recipes" / "kimi_k31_pro_online.yaml"
+    return Path(__file__).resolve().parent / "recipes" / "kimi_k31_pro.yaml"
 
 
 def load_recipe(path: Optional[str | os.PathLike] = None) -> Dict[str, Any]:
