@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Common subgraph descriptions for Flex AWQ-SSZ and Flex SmoothQuant.
 
 The two transforms used to rediscover the same dependency graph independently.

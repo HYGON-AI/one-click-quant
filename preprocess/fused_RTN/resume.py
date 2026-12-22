@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Durable per-rank layer boundaries for the streaming RTN writer."""
 
 from __future__ import annotations

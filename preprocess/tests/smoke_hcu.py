@@ -1,4 +1,6 @@
-"""Explicit DCU smoke; optional real Kimi DSA weights, no full model allocation."""
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+"""Explicit HCU smoke; optional real Kimi DSA weights, no full model allocation."""
 
 import argparse
 import json
@@ -20,7 +22,7 @@ def main():
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
     if not torch.cuda.is_available():
-        raise RuntimeError("DCU/CUDA is required for this explicit smoke")
+        raise RuntimeError("HCU/CUDA is required for this explicit smoke")
     device = torch.device("cuda:0")
     torch.manual_seed(123)
     records = {"device": torch.cuda.get_device_name(0), "torch": torch.__version__, "quantizers": []}

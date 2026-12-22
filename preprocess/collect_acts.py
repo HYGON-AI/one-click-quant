@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Bounded real-input calibration, usable with full models or layer-wise runners.
 
 The Python API accepts multimodal tensor dictionaries and model-specific state.

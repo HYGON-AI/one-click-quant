@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Numerical acceptance gates, independent of checkpoint structural verification."""
 
 from __future__ import annotations

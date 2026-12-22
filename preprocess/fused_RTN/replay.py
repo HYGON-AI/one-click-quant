@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """RTN execution backend, sharing exact codes/scales with search and packing."""
 
 from contextlib import contextmanager

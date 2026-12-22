@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Kimi-K3.1-Pro uses the K3 MXFP4 storage layout and a separate runtime class."""
 
 from __future__ import annotations

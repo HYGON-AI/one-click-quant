@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Kimi text-prefill execution. Model code owns attention; this adapter owns EP/state."""
 
 from __future__ import annotations

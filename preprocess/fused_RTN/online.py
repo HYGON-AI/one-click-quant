@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Connect reusable online calibration to the RTN weight-streaming entry."""
 
 from __future__ import annotations
@@ -172,7 +174,8 @@ def run_layer(*, engine, ns, runtime, loader, adapter, naming, recipe, text_conf
         result = coordinated("pack-layer", lambda: emit_bucket(
             store=store, plan=plan, bits_map=bits_map, writer=writer, write_shared=write_shared,
             round_scale_bf16=round_scale_bf16))
-    del store, ctx
+    # Release the weights captured by stage callbacks before collecting cycles.
+    store = ctx = None
     gc.collect()
     if runtime.device.type == "cuda":
         torch.cuda.empty_cache()

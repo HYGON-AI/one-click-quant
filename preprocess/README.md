@@ -281,15 +281,15 @@ python -m preprocess.quality \
 合入模型 recipe 前仍需独立数据集上的 PPL、任务集、长上下文、多模态、prefill/decode 和 MTP 验收。
 未加入自动后端启动或整模型 PPL 调度。
 
-## 回归与 DCU smoke
+## 回归与 HCU smoke
 
 ```bash
 python -m pytest preprocess/tests preprocess/fused_RTN/tests -q
-HIP_VISIBLE_DEVICES=0 python -m preprocess.tests.smoke_dcu \
-  --model /path/to/Kimi-K3.1-Pro --output /tmp/preprocess-dcu-smoke.json
+HIP_VISIBLE_DEVICES=0 python -m preprocess.tests.smoke_hcu \
+  --model /path/to/Kimi-K3.1-Pro --output /tmp/preprocess-hcu-smoke.json
 ```
 
-DCU smoke 验证 INT4/INT8/FP8 的搜索/pack 一致性，以及真实 DSA 权重和 KDA 局部旋转的
+HCU smoke 验证 INT4/INT8/FP8 的搜索/pack 一致性，以及真实 DSA 权重和 KDA 局部旋转的
 BF16 等价误差；使用合成激活，不代表整模型任务精度。
 搜索数学版本已升级，旧数学版本生成的断点会拒绝继续使用，避免新旧参数混合。
 `preprocess_quality.json` 的恢复运行报告只包含本次实际执行的搜索。

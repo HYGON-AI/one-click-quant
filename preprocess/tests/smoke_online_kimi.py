@@ -1,4 +1,6 @@
-"""Explicit DCU real-data calibration. --mini uses random small model weights."""
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+"""Explicit HCU real-data calibration. --mini uses random small model weights."""
 
 import argparse
 import json

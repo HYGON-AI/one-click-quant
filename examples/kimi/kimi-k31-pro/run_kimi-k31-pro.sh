@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 # Kimi-K3.1-Pro 1218-01: online W4A8 SSZ/RTN, expert parallelism, no QuaRot.
 set -euo pipefail
 

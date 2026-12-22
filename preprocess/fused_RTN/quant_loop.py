@@ -988,9 +988,7 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
         phase_err = e
     finally:
         loader.clear()
-        del loader
-        if session is not None:
-            del session
+        loader = session = None
         gc.collect()
         if runtime.device.type == "cuda":
             torch.cuda.empty_cache()
@@ -1021,7 +1019,7 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
                 raise ValueError(f"layer_bits conflict for {mod}: {prev} vs {bits}")
             layer_bits[mod] = int(bits)
 
-    del writer, progress
+    writer = progress = None
     gc.collect()
 
     # -- rank0: merge + metadata + verify ----------------------------------

@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Streaming MXFP4 to BF16 checkpoint unpack for Kimi-K3/K3.1."""
 
 from __future__ import annotations

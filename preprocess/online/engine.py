@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Reusable stage orchestration; no model names and no RTN/GPTQ assumptions."""
 
 from __future__ import annotations
@@ -54,7 +56,7 @@ class LayerReplay:
             finally:
                 if collector is not None:
                     collector.close()
-                del batch
+                batch = None
 
 
 class OnlineCalibration:
@@ -150,7 +152,8 @@ class OnlineCalibration:
         record["searches"] = list(ctx.extras.get("quality_records", [])[search_start:])
         self.next_layer += 1
         self.records.append(record)
-        del layer, replay, reference
+        layer = replay = None
+        del reference
         for handle in nonfusion_handles:
             handle.remove()
         # Instance-bound model methods (e.g. EP expert execution) form cycles.
