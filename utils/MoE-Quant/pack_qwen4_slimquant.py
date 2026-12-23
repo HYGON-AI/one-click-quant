@@ -1,4 +1,4 @@
-"""Pack Qwen4 GPTQ projections, optionally with BF16 -> INT8 RTN for PLE and MTP."""
+"""Pack Qwen4 GPTQ with a shared PLE/MTP RTN plan for SlimQuant and compressed-tensors."""
 
 from __future__ import annotations
 
@@ -161,7 +161,7 @@ def load_projection(intermediate, module, bits, shape):
         torch.is_tensor(data.get(k)) for k in ("qweight", "scale", "zero")
     ):
         raise ValueError(f"{path}: expected qweight, scale and zero tensors")
-    codes, scale, zero = data["qweight"], data["scale"].float(), data["zero"]
+    codes, scale, zero = data["qweight"], data["scale"], data["zero"]
     if data.get("bits") != bits or codes.dtype != torch.uint8 or tuple(codes.shape) != tuple(shape):
         raise ValueError(f"{path}: expected {bits}-bit GPTQ codes with shape {shape}")
     if scale.shape != (shape[0], 1) or zero.shape != scale.shape:
@@ -175,6 +175,7 @@ def load_projection(intermediate, module, bits, shape):
 
 def pack_projection(intermediate, module, bits, shape):
     codes, scale, zero = load_projection(intermediate, module, bits, shape)
+    scale = scale.float()
     # Re-encode the saved GPTQ codes directly. Subtract before narrowing (INT8 zero is 128).
     signed = (codes.to(torch.int16) - zero.to(torch.int16)).to(torch.int8)
     if bits == 4:
@@ -203,10 +204,59 @@ def pack_experts(intermediate, module, shape):
     return weight, scale
 
 
+def compressed_tensors_layout(plan, num_experts):
+    """Expand fused names for CT. Only main GPTQ experts have packed INT4 weights."""
+    from pack_quantized_model import prepare_quantization_config
+
+    bits = {}
+    for module, width in plan.bits.items():
+        if module in plan.bare_modules:
+            for _, _, name in expert_parts(module, num_experts):
+                bits[name] = width
+        else:
+            bits[module] = width
+    # The resolved plan already includes the RTN targets and their exclusions.
+    args = argparse.Namespace(
+        activation_bits=8, group_size=None, ignore=plan.ignore, quantize_only_experts=False,
+    )
+    config = prepare_quantization_config(args, Qwen4MoeAdapter(), bits)
+    int4 = config["config_groups"]["group_int4"]
+    # The generic layer regex also matches mtp.layers.0. Keep MTP in the
+    # fallback INT8 Linear group even where decoder layer numbers overlap.
+    int4["targets"] = [
+        r"re:^(?!mtp\.)" + target.removeprefix("re:") for target in int4["targets"]
+    ]
+    for name, width in bits.items():
+        if Qwen4MoeAdapter.match_ignore(name, config["ignore"]) or (
+            Qwen4MoeAdapter.match_ignore(name, int4["targets"]) != (width == 4)
+        ):
+            raise ValueError(f"CT config disagrees with the INT{width} plan for {name}")
+    return config, bits
+
+
+def write_ct_experts(writer, intermediate, module, shape, *, rtn=None):
+    """Write separate gate/up/down projections, without requantizing any codes."""
+    from pack_quantized_model import pack_weight
+
+    height, cols = expert_projection_shape(module, shape)
+    for expert, part, name in expert_parts(module, shape[0]):
+        if rtn is None:
+            codes, scale, zero = load_projection(intermediate, name, 4, (height, cols))
+            packed = pack_weight({"qweight": codes, "scale": scale, "zero": zero}, 4, True)
+        else:
+            rows = slice(part * height, (part + 1) * height)
+            packed = {k: tensor[expert, rows] for k, tensor in rtn.items()}
+        writer.add({f"{name}.{k}": tensor for k, tensor in packed.items()})
+
+
 @torch.inference_mode()
 def pack_checkpoint(
     source, intermediate, output, shard_mb, *, ple_mtp_w8a8=False, dry_run=False, verify_gptq=False,
+    pack_format="slimquant",
 ):
+    ct = pack_format == "compressed-tensors"
+    if ct and not ple_mtp_w8a8:
+        raise ValueError("Use --ple-mtp-w8a8 with compressed-tensors or the legacy --mtp-int4 packer.")
     dry_run = dry_run or verify_gptq
     if shard_mb <= 0:
         raise ValueError("--max-shard-size-mb must be positive")
@@ -217,6 +267,8 @@ def pack_checkpoint(
     adapter, plan, compression = build_plan(
         config, weight_map, intermediate, ple_mtp_w8a8=ple_mtp_w8a8,
     )
+    if ct:
+        compression, ct_bits = compressed_tensors_layout(plan, adapter.text_config["num_experts"])
     logging.info("%s: %s, weight bits/counts %s", output, compression["quant_method"], plan.counts())
     writer = None if dry_run else ShardWriter(output, max_shard_bytes=shard_mb * 1024**2)
     by_shard = defaultdict(list)
@@ -250,6 +302,9 @@ def pack_checkpoint(
                     elif not use_rtn and verify_gptq:
                         load_projection(intermediate, module, bits, shape)
                     continue
+                if ct and bits == 4:
+                    write_ct_experts(writer, intermediate, module, shape)
+                    continue
                 if use_rtn:
                     # Match --mtp-int4: round the INT4 scale to BF16, keep INT8 scales in FP32.
                     packed = pack_slimquant_rtn(
@@ -266,7 +321,10 @@ def pack_checkpoint(
                 width = shape[-1] // 2 if bits == 4 else shape[-1]
                 if weight.shape != (*shape[:-1], width) or scale.shape != (*shape[:-1], 1):
                     raise ValueError(f"Unexpected packed INT{bits} weight or scale shape for {key}")
-                writer.add({key: weight, plan.scale_key(module): scale})
+                if ct and module in plan.bare_modules:
+                    write_ct_experts(writer, intermediate, module, shape, rtn=packed)
+                else:
+                    writer.add({key: weight, plan.scale_key(module): scale})
 
     if dry_run:
         if verify_gptq:
@@ -276,18 +334,32 @@ def pack_checkpoint(
         return
     finalize.dump_rank_weight_map(writer)
     packed_map = finalize.merge_ranks(output, world_size=1)
-    if packed_map.keys() != weight_map.keys() | {plan.scale_key(m) for m in plan.bits}:
+    expected = set(weight_map)
+    verify_weights = plan.weight_key
+    if ct:
+        expected.difference_update(plan.bare_modules)
+        verify_weights = {}
+        for name, bits in ct_bits.items():
+            if bits == 4:
+                expected.update({f"{name}.weight_packed", f"{name}.weight_shape"})
+            else:
+                verify_weights[name] = f"{name}.weight"
+                expected.add(f"{name}.weight")
+            expected.add(f"{name}.weight_scale")
+    else:
+        expected.update(plan.scale_key(m) for m in plan.bits)
+    if packed_map.keys() != expected:
         raise ValueError(f"Packed keys do not match the plan for {output}")
     finalize.write_index(output, packed_map)
     adapter.copy_artifacts(str(source), str(output))
     finalize.write_config(
         model_dir=str(source), save_dir=output, quantization_config=compression,
-        section=adapter.quant_config_section, normalize_config_fields=False,
-        config_hook=adapter.adjust_config if "ngram_embedding" in compression["mixed_precision"] else None,
+        section="quantization_config" if ct else adapter.quant_config_section,
+        normalize_config_fields=False, config_hook=adapter.adjust_config if ple_mtp_w8a8 else None,
     )
     verify.verify_packed(
-        output, source_keys=set(weight_map), quantized_modules=set(plan.bits),
-        quantized_weight_keys=plan.weight_key, require_quant_method=compression["quant_method"],
+        output, source_keys=expected, quantized_modules=set(verify_weights),
+        quantized_weight_keys=verify_weights, require_quant_method=compression["quant_method"],
     )
     logging.info("%s packed successfully: %s", compression["quant_method"], output)
 
@@ -298,6 +370,7 @@ if __name__ == "__main__":
     parser.add_argument("--quantized_model_path", type=Path, required=True)
     parser.add_argument("--packed_model_path", type=Path, required=True)
     parser.add_argument("--max-shard-size-mb", type=int, default=4096)
+    parser.add_argument("--pack-format", choices=("slimquant", "compressed-tensors"), default="slimquant")
     parser.add_argument("--ple-mtp-w8a8", action="store_true",
                         help="Pack INT8 PLE and MTP with the main GPTQ weights in one checkpoint")
     parser.add_argument("--dry-run", action="store_true",
@@ -310,4 +383,5 @@ if __name__ == "__main__":
         args.model_name_or_path, args.quantized_model_path,
         args.packed_model_path, args.max_shard_size_mb,
         ple_mtp_w8a8=args.ple_mtp_w8a8, dry_run=args.dry_run, verify_gptq=args.verify_gptq,
+        pack_format=args.pack_format,
     )

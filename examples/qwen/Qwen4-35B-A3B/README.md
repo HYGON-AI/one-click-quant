@@ -9,21 +9,21 @@ MoE-Quant GPTQ 总说明见 [MoE-Quant README](../../../utils/MoE-Quant/README.m
 
 | 脚本 | 方法 | 权重数值 | 打包格式 | 适用场景 |
 |---|---|---|---|---|
-| `run-qwen4-35b-a3b-moe-quant-w4a8-compressed-tensors.sh` | MoE-Quant GPTQ + pack | 专家 INT4；q/k/v、shared_expert、linear_attn qkv/z INT8；MTP 专家 INT4 RTN；PLE/ngram BF16 | compressed-tensors（`pack-quantized` / `int-quantized`） | **推荐主推**：可复现 GPTQ W4A8 |
-| `run-qwen4-35b-a3b-moe-quant-w4a8-slimquant.sh` | MoE-Quant GPTQ + SlimQuant pack | 同上；可选 `--ple-mtp-w8a8` 把 PLE/ngram 与 MTP 打成 INT8 RTN | slimquant_w4a8（`mixed_precision`） | 需要 SlimQuant 落盘或复用 GPTQ 中间结果 |
+| `run-qwen4-35b-a3b-moe-quant-w4a8-compressed-tensors.sh` | MoE-Quant GPTQ + pack | 主网专家 INT4，q/k/v、共享专家、linear_attn qkv/z INT8，可选 `--ple-mtp-w8a8` | compressed-tensors（`pack-quantized` / `int-quantized`） | 从原模型量化或复用 GPTQ 中间结果 |
+| `run-qwen4-35b-a3b-moe-quant-w4a8-slimquant.sh` | MoE-Quant GPTQ + SlimQuant pack | 同上，支持相同的 `--ple-mtp-w8a8` 方案 | slimquant_w4a8（`mixed_precision`） | 需要 SlimQuant 落盘或复用 GPTQ 中间结果 |
 | `run-qwen4-35b-a3b-fused-rtn-w8a8-slimquant.sh` | fused_RTN | 选中模块全 INT8（含 PLE/MTP；先 Flex/Smooth） | slimquant_w8a8 | 一键 W8A8 SlimQuant |
 | `run-qwen4-35b-a3b-fused-rtn-w8a8-compressed-tensors.sh` | fused_RTN | 选中模块全 INT8（含 PLE/MTP；先 Flex/Smooth） | compressed-tensors `int-quantized` | **一键 W8A8 CT** |
 | `run-qwen4-35b-a3b-fused-rtn-w8a8-fp8-compressed-tensors.sh` | fused_RTN | 选中模块 FP8 E4M3（含 PLE/MTP；**无** Flex/Smooth） | compressed-tensors `float-quantized` | 一键 W8A8 FP8 CT |
 
 激活声明：上述 W\*A8 入口均为 dynamic per-token INT8（FP8 权重脚本为 dynamic FP8 激活声明）。  
-默认选中范围：主网+MTP 的 `mlp.experts`、`self_attn.{q,k,v}_proj`、`mlp.shared_expert.{gate,up,down}_proj`、`linear_attn.{in_proj_qkv,in_proj_z}`、layer1 `ngram_embedding.shard_*`，以及 PLE `key/value_proj`、`mtp.fc_*`、MTP `o_proj`；主网 `o_proj` / router / HC / embed / lm_head / visual 等保持 BF16。
+默认量化主网和 MTP 的路由专家、Q/K/V、共享专家和 linear_attn 的 qkv/z。PLE、ngram、MTP 的 fc 和 o_proj 精度见下方方案对比表。主网 o_proj、router、HC、embed、lm_head 和 visual 等保持 BF16。
 
 ## 使用规则
 
 ### 通用
 - 设备：`HIP_VISIBLE_DEVICES` 或 `CUDA_VISIBLE_DEVICES`。
 - 多机（fused_RTN）：`NNODES` / `NODE_RANK` / `MASTER_ADDR` / `MASTER_PORT`。
-- 未知参数或 `--` 之后的参数会转发给底层 Python（fused_RTN 或 pack 脚本）。
+- fused_RTN 脚本会把额外参数转发给底层 Python。MoE-Quant 脚本支持的选项见各自的 `--help`。
 
 ### fused_RTN 三个脚本
 - **必填**：`--model`、`--save-dir`。
@@ -54,8 +54,26 @@ bash examples/qwen/Qwen4-35B-A3B/run-qwen4-35b-a3b-fused-rtn-w8a8-fp8-compressed
 - `--save-dir` 与 `--packed-dir` 必须是**不同**目录，且不能互相包含。
 - 正式跑 GPTQ+pack 时，两个输出目录须为**新目录或空目录**。
 - `--pack-only`：跳过 GPTQ，复用已有中间结果（需含 `metadata.pt` 与各投影的 `quantized_weight.pt`）。
-- SlimQuant 脚本额外支持：`--ple-mtp-w8a8`、`--dry-run`、`--verify-gptq`、`--log-dir`。
-- CT 脚本固定 pack 时带 `--mtp-int4`。
+- 两个脚本都支持 `--ple-mtp-w8a8`。省略时保留默认方案，CT 仍调用原来的 `--mtp-int4` 打包器。
+- CT 开启 `--ple-mtp-w8a8` 后支持 `--max-shard-size-mb`、`--dry-run` 和 `--verify-gptq`。后两个选项会跳过校准和写盘，分别检查文件覆盖及原始权重头、进一步读取并校验所有 GPTQ 投影。SlimQuant 还支持 `--log-dir`。
+
+#### 用同一份 GPTQ 中间结果导出两种格式
+
+两个脚本都传入 `--pack-only --ple-mtp-w8a8`，并使用同一个原始 BF16 模型和 GPTQ 中间目录。打包器直接读取主网 GPTQ 量化码和 scale。PLE key/value、ngram 各表、MTP 路由专家、共享专家、Q/K/V、o_proj、fc_embedding 和 fc_hidden 共用逐行对称 INT8 RTN，scale 为 FP32。PLE 卷积、归一化和整数索引保留原精度。
+
+```bash
+for format in compressed-tensors slimquant; do
+  bash "examples/qwen/Qwen4-35B-A3B/run-qwen4-35b-a3b-moe-quant-w4a8-${format}.sh" \
+    --model /path/to/Qwen4-35B-A3B \
+    --save-dir /path/to/intermediate-gptq \
+    --packed-dir "/path/to/w4a8-${format}-ple-mtp" \
+    --pack-only --ple-mtp-w8a8
+done
+```
+
+CT 按专家拆分 gate/up/down，主网 INT4 用 INT32 打包，MTP 存 INT8。SlimQuant 保留融合专家张量，主网 INT4 每字节打包两个值并存储 `scale / 16`。两者均设置 `text_config.ple_embedding_dtype="int8"`。CT 使用 `quantization_config`，SlimQuant 使用 `compression_config`。
+
+#### 其他用法
 
 ```bash
 # 推荐：GPTQ → compressed-tensors
@@ -85,6 +103,7 @@ bash examples/qwen/Qwen4-35B-A3B/run-qwen4-35b-a3b-moe-quant-w4a8-slimquant.sh \
 | 方案 | 主网专家 | MTP 专家 | PLE key/value | ngram | MTP fc / o_proj |
 |---|---|---|---|---|---|
 | GPTQ W4A8 CT | INT4 GPTQ | INT4 RTN | BF16 | BF16 | BF16 |
+| GPTQ W4A8 CT + `--ple-mtp-w8a8` | INT4 GPTQ | INT8 RTN | INT8 | INT8 | INT8 |
 | GPTQ W4A8 SlimQuant + `--ple-mtp-w8a8` | INT4 GPTQ | INT8 RTN | INT8 | INT8 | INT8 |
 | fused_RTN + **`qwen4_35b_a3b.yaml`**（W8 INT8） | INT8（先 Flex/Smooth） | INT8 | INT8 | INT8 | INT8 |
 | fused_RTN + **`qwen4_35b_a3b_fp8.yaml`**（FP8） | FP8 E4M3（纯 RTN） | FP8 | FP8 | FP8 | FP8 |
@@ -96,4 +115,4 @@ bash examples/qwen/Qwen4-35B-A3B/run-qwen4-35b-a3b-moe-quant-w4a8-slimquant.sh \
 | **`qwen4_35b_a3b.yaml`** | W8 INT8 slimquant / CT 默认 | `flex_awq_ssz` + `flex_smooth_quant` | 是（≈431；adapter 默认） |
 | **`qwen4_35b_a3b_fp8.yaml`** | FP8 CT 默认（关闭 Flex/Smooth） | `[]` | 是（≈431；adapter 默认） |
 
-Qwen4-MoE 的 PLE/MTP 扩展由 checkpoint adapter 默认开启（Flash-Next / `qwen4_exp` 仍保持 Mixed-w4a8 的 BF16 忽略集）。若要回退那 5 个模块为 BF16，用 `--ignore`。QuaRot 对 Qwen4 HC 不可用，默认不启用。
+在 fused_RTN 流程中，Qwen4-MoE 的 PLE/MTP 扩展由 checkpoint adapter 默认开启（Flash-Next / `qwen4_exp` 仍保持 Mixed-w4a8 的 BF16 忽略集）。若要回退那 5 个模块为 BF16，用 `--ignore`。QuaRot 对 Qwen4 HC 不可用，默认不启用。
