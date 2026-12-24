@@ -95,10 +95,30 @@ class GlmMoeDsaExpertMLP(nn.Module):
         self.down_proj = nn.Linear(intermediate_dim, hidden_dim, bias=False, dtype=dtype)
         self.act_fn = act_fn
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(
-            self.act_fn(self.gate_proj(hidden_states)) * self.up_proj(hidden_states)
-        )
+    def forward(self, hidden_states: torch.Tensor, routing=None) -> torch.Tensor:
+        # Both projection hooks must see the same token order, including after EP all-to-all.
+        projections = (self.gate_proj, self.up_proj, self.down_proj)
+        try:
+            for proj in projections:
+                proj._calibration_route = routing
+            return self.down_proj(
+                self.act_fn(self.gate_proj(hidden_states)) * self.up_proj(hidden_states)
+            )
+        finally:
+            for proj in projections:
+                del proj._calibration_route
+
+
+def single_group_route(logits, bias, config):
+    if config.n_group != 1 or config.topk_group != 1:
+        raise ValueError("Logits-only GLM adapter requires a single routing group")
+    prob = logits.float().sigmoid()
+    ids = torch.argsort(prob + bias, dim=-1, descending=True, stable=True)
+    ids = ids[:, :config.num_experts_per_tok].contiguous()
+    weights = prob.gather(1, ids)
+    if config.norm_topk_prob:
+        weights = weights / (weights.sum(-1, keepdim=True) + 1e-20)
+    return weights * config.routed_scaling_factor, ids
 
 
 class GlmMoeDsaSparseMoeBlock(nn.Module):
@@ -151,7 +171,14 @@ class GlmMoeDsaSparseMoeBlock(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         original_shape = hidden_states.shape
         residual = hidden_states
-        _, topk_weights, topk_indices = self.gate(hidden_states)
+        routed_output = self.gate(hidden_states)
+        if isinstance(routed_output, torch.Tensor):
+            # Transformers 5.12 returns logits only. The GLM-5.3 checkpoint uses one group.
+            topk_weights, topk_indices = single_group_route(
+                routed_output, self.gate.e_score_correction_bias, self.config
+            )
+        else:
+            _, topk_weights, topk_indices = routed_output
         flat_hidden_states = hidden_states.reshape(-1, self.hidden_dim)
         if self.ep_size == 1:
             routed = self._dispatch_local(flat_hidden_states, topk_indices, topk_weights)
@@ -177,7 +204,7 @@ class GlmMoeDsaSparseMoeBlock(nn.Module):
             if expert is None:
                 raise RuntimeError(f"Local dispatch selected non-local expert {expert_idx}.")
             topk_pos, token_idx = torch.where(expert_mask[expert_idx])
-            current = expert(hidden_states[token_idx])
+            current = expert(hidden_states[token_idx], topk_weights[token_idx, topk_pos])
             current = current * topk_weights[token_idx, topk_pos, None]
             output.index_add_(0, token_idx, current.to(output.dtype))
         return output
@@ -242,7 +269,7 @@ class GlmMoeDsaSparseMoeBlock(nn.Module):
             # BF16. Cast the weighted result back to the destination dtype before
             # index_put, matching _dispatch_local.
             local_output[positions] = (
-                expert(received_tokens[positions]) * received_weights[positions, None]
+                expert(received_tokens[positions], received_weights[positions]) * received_weights[positions, None]
             ).to(local_output.dtype)
 
         returned = sorted_tokens.new_empty(sorted_tokens.shape)
@@ -320,6 +347,13 @@ def create_glm_causal_mask(
     position_ids: torch.Tensor,
 ) -> torch.Tensor:
     upstream = _import_glm_upstream()
+    import inspect
+    if "allow_is_causal_skip" not in inspect.signature(upstream["create_causal_mask"]).parameters:
+        # Unpadded, uncached, contiguous calibration sequences. DSA adds this
+        # mask to index scores, so a boolean SDPA mask is insufficient.
+        batch, length = hidden_states.shape[:2]
+        mask = hidden_states.new_full((length, length), torch.finfo(hidden_states.dtype).min)
+        return mask.triu_(diagonal=1)[None, None].expand(batch, 1, length, length)
     return upstream["create_causal_mask"](
         config=config,
         inputs_embeds=hidden_states,

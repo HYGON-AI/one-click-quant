@@ -62,7 +62,13 @@ def parse_args():
     parser.add_argument("--sym", action="store_true", help="Whether to use symmetric quantization")
     parser.add_argument("--rel_damp", type=float, default=1e-2)
     parser.add_argument("--block_size", type=int, default=128)
-    parser.add_argument("--quantization_scale", type=str, default="absmax", choices=["absmax", "mse"])
+    parser.add_argument("--quantization_scale", type=str, default="absmax", choices=["absmax", "mse", "hmse"])
+    parser.add_argument("--router_weighted", action="store_true",
+                        help="GLM-5.3 expert Hessians use post-routing contribution weights.")
+    parser.add_argument("--calibration_token_ids", action="store_true",
+                        help="Read pretokenized calibration-only JSONL, without truncation.")
+    parser.add_argument("--pilot_last_layer", type=int,
+                        help="Stop after a partial calibration. Never publish complete metadata.")
     parser.add_argument("--quantization_order", type=str, default="default", choices=["default", "activation"])
     parser.add_argument(
         "--quantize_only_experts",
@@ -192,6 +198,16 @@ def build_model_context(args, runtime):
     adapter = get_model_adapter(config)
     print(f"[INFO] model adapter={adapter.name}")
     adapter.validate_quantization_args(args)
+    if getattr(args, "router_weighted", False) or getattr(args, "quantization_scale", "") == "hmse":
+        if (adapter.name != "glm_moe_dsa" or not args.quantize_only_experts or args.bits != 4
+                or args.group_size is not None or not args.sym or args.force_int8
+                or args.tie_gptq_handles or args.resume):
+            raise ValueError("Use fresh GLM-5.3 expert-only symmetric channel W4 GPTQ for router weighting/HMSE.")
+    if getattr(args, "pilot_last_layer", None) is not None:
+        if not 0 <= args.pilot_last_layer < config.num_hidden_layers or args.resume:
+            raise ValueError("Bad pilot range or resume request")
+        if not args.save_dir or (os.path.isdir(args.save_dir) and os.listdir(args.save_dir)):
+            raise ValueError("Pilot requires a separate empty output directory")
     adapter.prepare_config(config, runtime.world_size)
     with init_empty_weights():
         model = adapter.build_empty_model(config, runtime.dtype, attn_implementation=args.attn_implementation).eval()
@@ -203,10 +219,16 @@ def build_model_context(args, runtime):
 
 def prepare_calibration_context(args, runtime, model_context):
     print("[INFO] Preparing calibration dataset...")
-    dataset = data_utils.prepare_calibration_dataset(
-        args.dataset_name_or_path, model_context.tokenizer, args.max_sequence_length,
-        args.num_calibration_samples, args.seed
-    )
+    if getattr(args, "calibration_token_ids", False):
+        dataset = data_utils.load_token_traces(args.dataset_name_or_path, args.num_calibration_samples,
+                                              args.max_sequence_length, model_context.config.vocab_size)
+        if len(dataset) % runtime.world_size:
+            raise ValueError("Uneven calibration shards")
+    else:
+        dataset = data_utils.prepare_calibration_dataset(
+            args.dataset_name_or_path, model_context.tokenizer, args.max_sequence_length,
+            args.num_calibration_samples, args.seed
+        )
     print(f"[INFO] Calibration dataset prepared, {len(dataset)} sequences.")
     num_seq_per_rank = len(dataset) // runtime.world_size
     dataset = dataset[runtime.rank * num_seq_per_rank : (runtime.rank + 1) * num_seq_per_rank]
@@ -273,8 +295,14 @@ def collect(block, block_idx, model, args, adapter, ignore_rules, inputs, positi
     hooks = {}
 
     def update_handle_hook(name):
-        def _hook(_, inp, out):
-            handles[name].update(inp[0])
+        def _hook(module, inp, out):
+            if getattr(args, "router_weighted", False) and adapter.is_routed_expert(name):
+                routing = getattr(module, "_calibration_route", None)
+                if routing is None:
+                    raise RuntimeError(f"Missing expert routing weights for {name}")
+                handles[name].update(inp[0], routing)
+            else:
+                handles[name].update(inp[0])
 
         return _hook
 
@@ -355,6 +383,8 @@ def save_quantization_metadata(args, ignore_rules, adapter=None):
             "force_int8": list(args.force_int8 or []),
             "quantize_only_experts": args.quantize_only_experts,
         }
+        if getattr(args, "router_weighted", False) or getattr(args, "quantization_scale", "") == "hmse":
+            metadata.update(router_weighted=args.router_weighted, clip=args.quantization_scale)
         if adapter is not None:
             metadata.update(adapter.quantization_metadata())
         os.makedirs(args.save_dir, exist_ok=True)
@@ -690,6 +720,10 @@ def process(args, runtime=None, model_context=None, calibration=None, checkpoint
         propagate(block, adapter, inputs, position_ids, block_states, device, offload_device)
 
         release(block, prefix, checkpoint, runtime)
+        if block_idx == getattr(args, "pilot_last_layer", None):
+            dist_utils.barrier(device_ids=[rank])
+            cleanup_runtime()
+            return
 
     adapter.quantize_output_head(model, args, runtime, inputs, checkpoint.weight_dir, quantize_shared_handle)
     dist_utils.barrier(device_ids=[rank])

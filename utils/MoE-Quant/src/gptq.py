@@ -73,7 +73,7 @@ class GPTQ:
 
     # preparatory methods
     @torch.no_grad()
-    def update(self, input: Tensor) -> None:
+    def update(self, input: Tensor, routing: Optional[Tensor] = None) -> None:
         """
         Update the estimate of Hessian matrix from a batch of data.
 
@@ -99,6 +99,11 @@ class GPTQ:
         input = input.float()
         # get number of samples (tokens) in batch
         num_new_samples = input.shape[0]
+        if routing is not None:
+            if routing.shape != (num_new_samples,):
+                raise ValueError("Routing and activation rows are not aligned")
+            # Weight the outer product once, not by the square of the router weight.
+            input = input * routing.float().sqrt()[:, None]
         # hessian update
         beta = self.num_samples / (self.num_samples + num_new_samples)
         alpha = 2.0 / (self.num_samples + num_new_samples)
@@ -201,6 +206,9 @@ class GPTQ:
                 dtype=dtype,
                 quantization_scale=self.quantization_scale,
             )
+            if self.quantization_scale == "hmse":
+                scale = quant_utils.hmse_channel_w4(self.W, self.H.diag(), scale[:, :1], dtype)
+                scale = scale.expand(-1, d_col)
             # Get permutation
             if self.quantization_order == QuantizationOrder.ACTIVATION:
                 perm = torch.argsort(self.H.diag(), descending=True)

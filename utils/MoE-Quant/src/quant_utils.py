@@ -208,6 +208,28 @@ def mse_scale(
 
 
 @torch.no_grad()
+@torch.no_grad()
+def hmse_channel_w4(weight, hdiag, initial, dtype):
+    """QDA HMSE search on Hygon's symmetric per-output-channel BF16 scale grid."""
+    if (weight.ndim != 2 or initial.shape != (weight.shape[0], 1)
+            or hdiag.shape != (weight.shape[1],) or dtype != torch.bfloat16
+            or not torch.isfinite(hdiag).all() or (hdiag < 0).any()):
+        raise ValueError("Invalid W4 channel HMSE input")
+    best = initial.float().clone()
+    error = torch.full_like(best, float("inf"))
+    for ratio in range(70, 106):
+        scale = (initial.float() * (ratio / 100.)).to(dtype).float()
+        # Match the GPTQ Triton round/floor convention including halfway cases.
+        codes = (weight / scale + 8.5).floor_().clamp_(0, 15) - 8
+        dequant = (codes * scale).to(dtype).float()
+        loss = ((weight - dequant).square() * hdiag).sum(-1, keepdim=True)
+        best = torch.where(loss < error, scale, best)
+        error = torch.minimum(error, loss)
+    if not torch.isfinite(error).all() or (best <= 0).any():
+        raise ValueError("Failed HMSE search")
+    return best
+
+
 def get_quantization_grid(
     weight: torch.Tensor,
     group_size: int,
