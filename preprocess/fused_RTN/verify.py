@@ -149,6 +149,32 @@ def verify_packed(
                         dt = handle.get_slice(key).get_dtype()
                         if not _dtype_ok(dt, str(expect_weight_dtype or "int8")):
                             dtype_bad.append(f"{key}: dtype={dt}")
+                        if expect_weight_dtype == "fp8":
+                            view = handle.get_slice(key)
+                            shape = view.get_shape()
+                            if len(shape) == 2:
+                                tiles = (view[i:i + 256, :] for i in range(0, shape[0], 256))
+                            elif len(shape) == 3:
+                                tiles = (view[e, i:i + 256, :] for e in range(shape[0])
+                                         for i in range(0, shape[1], 256))
+                            else:
+                                raise ValueError(f"unsupported FP8 weight rank: {key}")
+                            if any(not torch.isfinite(tile.float()).all() for tile in tiles):
+                                raise ValueError(f"nonfinite FP8 weight: {key}")
+                for key in keys:
+                    if not key.endswith(".weight_scale"):
+                        continue
+                    mod = key[:-len(".weight_scale")]
+                    if not quantized_modules or mod not in quantized_modules:
+                        continue
+                    scale = handle.get_tensor(key)
+                    weight_key = module_weight_keys.get(mod, mod + ".weight")
+                    with safe_open(root / weight_map[weight_key], framework="pt", device="cpu") as weights:
+                        shape = weights.get_slice(weight_key).get_shape()
+                    if tuple(scale.shape) != tuple(shape[:-1]) + (1,):
+                        raise ValueError(f"invalid per-channel scale shape: {key}")
+                    if not torch.isfinite(scale).all() or not (scale > 0).all():
+                        raise ValueError(f"invalid scale values: {key}")
         if dtype_bad:
             expect = "float8_e4m3fn" if expect_weight_dtype == "fp8" else "int8"
             raise ValueError(

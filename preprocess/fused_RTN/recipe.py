@@ -117,7 +117,11 @@ def is_global_rank0() -> bool:
     return True
 
 
-def assert_save_dir_policy(save_dir: str, *, model_dir: str, overwrite: bool) -> None:
+def assert_save_dir_policy(
+    save_dir: str, *, model_dir: str, overwrite: bool, resume: bool = False,
+) -> None:
+    if overwrite and resume:
+        raise ValueError("--resume conflicts with --overwrite-save-dir")
     p = Path(save_dir)
     source, output = Path(model_dir).resolve(), p.resolve()
     if output == source or output in source.parents or source in output.parents:
@@ -128,6 +132,9 @@ def assert_save_dir_policy(save_dir: str, *, model_dir: str, overwrite: bool) ->
         return
     if not p.is_dir():
         raise ValueError(f"--save-dir exists but is not a directory: {p}")
+    if resume:
+        # resume.start checks ownership and the exact signature under a lock.
+        return
     if any(p.iterdir()) and not overwrite:
         raise ValueError(
             f"--save-dir is non-empty: {p}. Pass --overwrite-save-dir to clear it, "

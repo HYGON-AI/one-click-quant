@@ -31,7 +31,7 @@ def _kimi_modeling(path):
     import transformers.utils.generic as generic
 
     if torch.version.hip:
-        # FLA 0.6 selects bf16x3 from the Triton version alone, but the DCU
+        # FLA 0.6 selects bf16x3 from the Triton version alone, but the HCU
         # backend does not support it. Use its full-precision fallback before
         # any KDA backward kernel is compiled; keep the installed FLA unchanged.
         import triton.language as tl
@@ -48,7 +48,7 @@ def _kimi_modeling(path):
         # the checkpoint, and all parameters are validated against its headers.
         if not (path / "modeling_kimi_linear.py").is_file():
             package.__path__.append(str(Path(__file__).resolve().parents[3]
-                                       / "examples/kimi/modeling"))
+                                       / "examples/kimi/kimi-k3/modeling"))
         sys.modules[package_name] = package
     if hasattr(generic, "OutputRecorder"):
         recorder = generic.OutputRecorder

@@ -44,6 +44,8 @@ QUANTIZABLE_LEAVES: Set[str] = {
     "q_b_proj",
     "kv_a_proj_with_mqa",
     "kv_b_proj",
+    # Kimi DSA indexer query projection, kept as W8 in the reference pack.
+    "wq_b",
     "f_a_proj",
     "f_b_proj",
     "b_proj",
@@ -109,6 +111,11 @@ class QuantPlan:
     bare_modules: Set[str] = field(default_factory=set)
     # Storage dtype for selected modules: ``int8`` (default INT RTN) or ``fp8``.
     weight_dtype: str = "int8"
+    # Quantizer used by each selected module.  ModelSlim Kimi recipes use SSZ
+    # for W4 experts and min/max RTN for W8 modules.
+    weight_methods: Dict[str, str] = field(default_factory=dict)
+    ssz_steps: Dict[str, int] = field(default_factory=dict)
+    ssz_keep_int4_codes: bool = False
 
     def bits_for(self, module: str) -> int:
         return int(self.bits.get(module, 0))
@@ -138,6 +145,12 @@ class QuantPlan:
         for bits in self.bits.values():
             out[bits] = out.get(bits, 0) + 1
         return dict(sorted(out.items()))
+
+    def method_for(self, module: str) -> str:
+        return self.weight_methods.get(module, "rtn")
+
+    def ssz_step_for(self, module: str) -> int:
+        return int(self.ssz_steps.get(module, 10))
 
 
 def module_names_from_keys(keys: Iterable[str]) -> List[str]:
@@ -212,6 +225,9 @@ def build_quant_plan(
     reconcile_ignore: bool = True,
     weight_dtype: str = "int8",
     leaf_patterns: Sequence[re.Pattern] = (),
+    weight_methods: Dict[int, str] | None = None,
+    ssz_step: int = 10,
+    protected_rules: Sequence[str] = (),
 ) -> QuantPlan:
     """Classify every Linear module into INT4 / INT8 / FP8 / BF16."""
     leaves = set(leaves or QUANTIZABLE_LEAVES)
@@ -219,11 +235,26 @@ def build_quant_plan(
     dtype = str(weight_dtype or "int8").lower()
     if dtype not in ("int8", "fp8"):
         raise ValueError(f"unsupported weight_dtype={weight_dtype!r}; use int8|fp8")
+    methods = {int(bits): str(method).lower() for bits, method in (weight_methods or {}).items()}
+    for bits, method in methods.items():
+        if bits not in (4, 8) or method not in ("rtn", "ssz"):
+            raise ValueError(f"unsupported weight method {bits}={method!r}; use rtn|ssz")
+    if int(ssz_step) < 1:
+        raise ValueError("ssz_step must be positive")
     ignore_rules = mq_adapter.resolve_ignore(
         user_ignore, False, force_int8=force_int8
     )
+    # Adapter protection is part of the resolved plan.  The planner checks
+    # ignore before force_int8, so a broad force rule cannot re-enable it.
+    for rule in protected_rules or ():
+        rule = str(rule).strip()
+        if rule and rule not in ignore_rules:
+            ignore_rules.append(rule)
 
-    plan = QuantPlan(ignore=list(ignore_rules), weight_dtype=dtype)
+    plan = QuantPlan(
+        ignore=list(ignore_rules), weight_dtype=dtype,
+        ssz_keep_int4_codes=methods.get(4) == "ssz" and getattr(mq_adapter, "ssz_keep_int4_codes", False),
+    )
 
     refs: Dict[str, ModuleRef] = {}
     for item in modules:
@@ -268,6 +299,11 @@ def build_quant_plan(
             plan.bits[module] = int(default_bits)
         if ref.bare:
             plan.bare_modules.add(module)
+        method = methods.get(plan.bits[module], "rtn")
+        if dtype == "fp8" and method == "ssz":
+            raise ValueError(f"FP8 module {module} cannot use SSZ")
+        plan.weight_methods[module] = method
+        plan.ssz_steps[module] = int(ssz_step)
 
     for module in plan.bits:
         plan.weight_key[module] = refs[module].emit_key

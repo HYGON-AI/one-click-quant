@@ -34,6 +34,9 @@ class PreprocessContext:
     # Optional activation cache: module_name -> [N, K] float tensor
     act_stats: Dict[str, torch.Tensor] = field(default_factory=dict)
     extras: Dict[str, Any] = field(default_factory=dict)
+    # Optional callback installed by an executable runner for NonFusion
+    # subgraphs.  Offline checkpoint preprocessing leaves this unset and
+    # refuses to apply a scale that would need an inverse runtime input hook.
     # Multi-GPU layer shard: None = own all modules (single process).
     layer_ids: Optional[Set[int]] = None
     rank: int = 0
@@ -71,6 +74,10 @@ class PreprocessTransform(ABC):
     """One preprocess step; mutates ``WeightStore`` in place."""
 
     name: str = "base"
+
+    def calibration_targets(self, weights, ctx):
+        """None collects all supported inputs; subclasses can bound stage scope."""
+        return None
 
     @abstractmethod
     def apply(self, weights: "WeightStore", ctx: PreprocessContext) -> None:

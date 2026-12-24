@@ -1,4 +1,4 @@
-"""Channel-wise RTN (round-to-nearest) + slimquant_w4a8 packing.
+"""Channel-wise RTN/SSZ quantization + slimquant_w4a8 packing.
 
 Math mirrors ``utils/MoE-Quant/src/quant_utils.find_quantization_meta`` (the
 symmetric GPTQ meta the packer consumes) and
@@ -48,6 +48,7 @@ __all__ = [
     "pack_int4_nibbles",
     "pack_slimquant_rtn",
     "rtn_channelwise",
+    "ssz_channelwise",
     "rtn_channelwise_fp8",
 ]
 
@@ -104,6 +105,73 @@ def rtn_channelwise(
     return (
         q.to(torch.int8).reshape(*prefix, -1),
         scale.reshape(*prefix, 1),
+    )
+
+
+@torch.no_grad()
+def ssz_channelwise(
+    weight: torch.Tensor,
+    bits: int,
+    *,
+    step: int = 10,
+    round_scale_bf16: bool = True,
+    keep_codes: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return per-output-channel Scan-Scale-Zero quantisation parameters.
+
+    This is the symmetric per-channel SSZ update used by ModelSlim.  The
+    initial scale is the min/max scale and every iteration performs a least
+    squares scale update followed by re-quantisation.  A channel keeps its
+    best scale independently, which is important for fused expert tensors.
+
+    With ``keep_codes``, use the Kimi reference rule: continue while any
+    channel improves, then round only the stored scale. The default uses
+    the ModelSlim tolerances and recomputes codes from the storage scale.
+    """
+    if int(step) < 1:
+        raise ValueError(f"SSZ step must be positive, got {step}")
+    rows, prefix = _as_rows(weight)
+    qmax_pos = _qmax_pos(bits)
+    w = rows.to(dtype=torch.float32)
+    scale = w.abs().amax(dim=1, keepdim=True).clamp(min=1e-12) / qmax_pos
+    q = torch.round(w / scale).clamp(-qmax_pos - 1, qmax_pos)
+    best_scale = scale.clone()
+    best_q = q.clone()
+    best_mse = (w - best_q * best_scale).square().mean(dim=1, keepdim=True)
+
+    # ModelSlim stops when every channel has converged.  Keeping a fixed upper
+    # bound also makes the result deterministic across CPU and accelerator.
+    for _ in range(int(step)):
+        denom = q.square().sum(dim=1, keepdim=True).clamp(min=1e-30)
+        current_scale = (w * q).sum(dim=1, keepdim=True) / denom
+        current_scale = current_scale.clamp(min=1e-12)
+        current_q = torch.round(w / current_scale).clamp(-qmax_pos - 1, qmax_pos)
+        current_mse = (w - current_q * current_scale).square().mean(dim=1, keepdim=True)
+        improved = current_mse < best_mse
+        if keep_codes:
+            # Small expert weights can improve even when the absolute MSE
+            # delta is below 1e-10. Test the whole row chunk, as in 1218-01.
+            converged = (~improved).all()
+        else:
+            delta = best_mse - current_mse
+            converged = torch.logical_or(
+                delta / best_mse.clamp(min=1e-4) < 1e-10,
+                delta.abs() < 1e-10,
+            ).all()
+        best_scale = torch.where(improved, current_scale, best_scale)
+        best_q = torch.where(improved, current_q, best_q)
+        best_mse = torch.where(improved, current_mse, best_mse)
+        q = current_q
+        if bool(converged):
+            break
+
+    # Search, online replay and packing all consume this same pair.
+    stored_scale = best_scale.to(torch.bfloat16) if round_scale_bf16 else best_scale
+    stored_scale = stored_scale.to(torch.float32)
+    stored_q = best_q if keep_codes else torch.round(w / stored_scale).clamp(-qmax_pos - 1, qmax_pos)
+    return (
+        stored_q.to(torch.int8).reshape(*prefix, -1),
+        stored_scale.reshape(*prefix, 1),
     )
 
 
@@ -185,6 +253,9 @@ def pack_slimquant_rtn(
     round_scale_bf16: bool = True,
     chunk_rows: int = 0,
     weight_dtype: str = "int8",
+    weight_method: str = "rtn",
+    ssz_step: int = 10,
+    ssz_keep_codes: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Quantise + pack one channel-wise weight into slimquant / FP8 artifacts.
 
@@ -197,6 +268,11 @@ def pack_slimquant_rtn(
     ignores INT nibble packing; ``bits`` must be 8 in that mode.
     """
     dtype = str(weight_dtype or "int8").lower()
+    method = str(weight_method or "rtn").lower()
+    if method not in ("rtn", "ssz"):
+        raise ValueError(f"unsupported weight_method={weight_method!r}; use rtn|ssz")
+    if dtype == "fp8" and method == "ssz":
+        raise ValueError("FP8 packing cannot use SSZ")
     if dtype == "fp8":
         if int(bits) != 8:
             raise ValueError(f"FP8 packing requires bits=8, got {bits}")
@@ -216,9 +292,12 @@ def pack_slimquant_rtn(
     step = int(chunk_rows) if int(chunk_rows or 0) > 0 else n
     for start in range(0, n, step):
         end = min(start + step, n)
-        codes, chunk_scale = rtn_channelwise(
-            rows[start:end], bits, round_scale_bf16=round_scale_bf16
-        )
+        quantize = ssz_channelwise if method == "ssz" else rtn_channelwise
+        kwargs = {"round_scale_bf16": round_scale_bf16}
+        if method == "ssz":
+            kwargs["step"] = int(ssz_step)
+            kwargs["keep_codes"] = ssz_keep_codes
+        codes, chunk_scale = quantize(rows[start:end], bits, **kwargs)
         if bits == 4:
             codes = pack_int4_nibbles(codes)
         if packed is None:

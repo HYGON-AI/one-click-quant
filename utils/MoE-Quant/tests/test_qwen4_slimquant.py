@@ -19,6 +19,7 @@ from preprocess.fused_RTN.models.qwen_flash_next import Qwen38FlashNextCheckpoin
 
 ROOT = Path(__file__).resolve().parents[3]
 LAUNCHER = ROOT / "examples/qwen/Qwen4-35B-A3B/run-qwen4-35b-a3b-moe-quant-w4a8-slimquant.sh"
+CT_LAUNCHER = LAUNCHER.with_name("run-qwen4-35b-a3b-moe-quant-w4a8-compressed-tensors.sh")
 
 
 class Qwen4LauncherTests(unittest.TestCase):
@@ -67,6 +68,27 @@ class Qwen4LauncherTests(unittest.TestCase):
             pack = (self.work / "python.args").read_text().splitlines()
             self.assertIn(mode, pack)
             self.assertEqual(pack[pack.index("--quantized_model_path") + 1], "gptq")
+
+    def test_ct_switch_only_changes_packing(self):
+        args = ["--save-dir", "gptq", "--packed-dir", "ct"]
+        self.launch(CT_LAUNCHER, *args)
+        original = (self.work / "torchrun.args").read_text()
+        pack = (self.work / "python.args").read_text().splitlines()
+        self.assertTrue(pack[0].endswith("/pack_quantized_model.py"))
+        self.assertIn("--mtp-int4", pack)
+        self.launch(CT_LAUNCHER, *args, "--ple-mtp-w8a8")
+        self.assertEqual((self.work / "torchrun.args").read_text(), original)
+        self.assertNotIn("--ple-mtp-w8a8", original)
+        pack = (self.work / "python.args").read_text().splitlines()
+        self.assertNotIn("--mtp-int4", pack)
+        self.assertIn("--ple-mtp-w8a8", pack)
+        self.assertEqual(pack[pack.index("--pack-format") + 1], "compressed-tensors")
+        self.launch(LAUNCHER, *args, "--ple-mtp-w8a8")
+        self.assertEqual((self.work / "torchrun.args").read_text(), original)
+        (self.work / "torchrun.args").unlink()
+        self.launch(CT_LAUNCHER, *args, "--ple-mtp-w8a8", "--verify-gptq")
+        self.assertFalse((self.work / "torchrun.args").exists())
+        self.assertIn("--verify-gptq", (self.work / "python.args").read_text())
 
     def test_log_directory_does_not_pollute_output(self):
         result = subprocess.run(
@@ -240,6 +262,91 @@ class Qwen4SlimQuantTest(unittest.TestCase):
             module = layer + ".self_attn.o_proj"
             self.assertEqual(Qwen38FlashNextCheckpointAdapter.match_ignore(module, q["ignore"]), ignored)
             self.assertEqual(result[module + ".weight"].dtype, torch.bfloat16 if ignored else torch.int8)
+
+    def test_ct_round_trip_matches_slimquant(self):
+        # Use non-uniform values so swapped experts, gate/up or rounding differences are visible.
+        config_path = self.source / "config.json"
+        config = json.loads(config_path.read_text())
+        config["text_config"]["num_experts"] = 2
+        config_path.write_text(json.dumps(config))
+        for name, weight in self.weights.items():
+            if ".mlp.experts." in name:
+                self.weights[name] = torch.arange(weight.numel() * 4, dtype=torch.bfloat16).view(
+                    2, weight.shape[1], 8
+                )
+            elif ".ple." in name or name.startswith("mtp."):
+                weight[0] = torch.tensor([143., 71.5, -143., 0.])
+        save_file(self.weights, self.source / "test.safetensors")
+        for i, proj in enumerate(("gate", "up", "down")):
+            path = self.gptq / f"{self.main}.mlp.experts.0.{proj}_proj" / "quantized_weight.pt"
+            data = torch.load(path, weights_only=True)
+            for expert in range(2):
+                dest = self.gptq / f"{self.main}.mlp.experts.{expert}.{proj}_proj"
+                dest.mkdir(exist_ok=True)
+                data["qweight"] = (torch.arange(32).view(4, 8) + i + expert * 3).remainder(16).byte()
+                data["scale"] = torch.full((4, 1), (i + 1 + expert) / 8, dtype=torch.bfloat16)
+                torch.save(data, dest / "quantized_weight.pt")
+
+        pack_checkpoint(self.source, self.gptq, self.output, 1, ple_mtp_w8a8=True)
+        ct = self.source.parent / "ct"
+        run = subprocess.run(
+            ["bash", str(CT_LAUNCHER), "--model", str(self.source), "--pack-only", str(self.gptq),
+             "--packed-dir", str(ct), "--ple-mtp-w8a8"],
+            cwd=self.source.parent, env=dict(os.environ, PYTHONPATH=""), capture_output=True, text=True,
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        cfg = json.loads((ct / "config.json").read_text())
+        self.assertNotIn("compression_config", cfg)
+        self.assertEqual(cfg["text_config"]["ple_embedding_dtype"], "int8")
+        quant = cfg["quantization_config"]
+        self.assertEqual(quant["quant_method"], "compressed-tensors")
+        self.assertEqual(cfg["text_config"]["quantization_config"], quant)
+        groups = quant["config_groups"]
+        self.assertEqual(groups["group_int4"]["format"], "pack-quantized")
+        self.assertEqual(groups["group_int8"]["format"], "int-quantized")
+        match = Qwen38FlashNextCheckpointAdapter.match_ignore
+        for name in ("mtp.fc_embedding", "mtp.fc_hidden", self.main + ".ple.kv_proj"):
+            self.assertFalse(match(name, quant["ignore"]))
+        for layer in (self.main, self.mtp):
+            expert = layer + ".mlp.experts.0.down_proj"
+            self.assertEqual(match(expert, groups["group_int4"]["targets"]), layer == self.main)
+            self.assertEqual(match(layer + ".self_attn.o_proj", quant["ignore"]), layer == self.main)
+
+        def read(folder):
+            index = json.loads((folder / "model.safetensors.index.json").read_text())["weight_map"]
+            return {key: t for filename in set(index.values())
+                    for key, t in load_file(folder / filename).items()}
+
+        slim, packed = read(self.output), read(ct)
+        for key, tensor in slim.items():
+            if ".mlp.experts." not in key:
+                torch.testing.assert_close(packed.pop(key), tensor, rtol=0, atol=0)
+                continue
+            is_scale = key.endswith(".weight_scale")
+            prefix = key.split(".mlp.experts.")[0]
+            parts = ["gate", "up"] if ".gate_up_proj" in key else ["down"]
+            for expert, matrix in enumerate(tensor):
+                for proj, rows in zip(parts, matrix.chunk(len(parts))):
+                    name = f"{prefix}.mlp.experts.{expert}.{proj}_proj"
+                    self.check_expert(packed, name, rows, is_scale)
+        self.assertFalse(packed)
+
+    def check_expert(self, packed, name, rows, is_scale):
+        if name.startswith("mtp."):
+            suffix = ".weight_scale" if is_scale else ".weight"
+            torch.testing.assert_close(packed.pop(name + suffix), rows, rtol=0, atol=0)
+        elif is_scale:
+            scale = packed.pop(name + ".weight_scale")
+            self.assertEqual(scale.dtype, torch.bfloat16)
+            torch.testing.assert_close(scale.float(), rows * 16, rtol=0, atol=0)
+        else:
+            codes = packed.pop(name + ".weight_packed")
+            self.assertEqual(codes.dtype, torch.int32)
+            shifts = torch.arange(0, 32, 4)
+            unpacked = (((codes.long().unsqueeze(-1) >> shifts) & 15) - 8).flatten(1)
+            expected = torch.stack((rows >> 4, (rows << 4) >> 4), dim=-1).flatten(1)
+            self.assertTrue(torch.equal(unpacked, expected))
+            self.assertEqual(packed.pop(name + ".weight_shape").tolist(), list(expected.shape))
 
 
 if __name__ == "__main__":

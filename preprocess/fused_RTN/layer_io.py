@@ -73,6 +73,7 @@ class LayerLoader:
         weight_map: Dict[str, str],
         mq_adapter,
         dtype: torch.dtype,
+        device: torch.device = torch.device("cpu"),
     ):
         ensure_moe_quant_on_path()
         from src import loading_utils  # noqa: WPS433 — MoE-Quant library
@@ -82,6 +83,7 @@ class LayerLoader:
         self.weight_map = weight_map
         self.adapter = mq_adapter
         self.dtype = dtype
+        self.device = device
         self.param_buffer: Dict[str, torch.Tensor] = {}
         self.loaded_shards: Set[str] = set()
         #: keys whose checkpoint dtype is *not* floating point (int/bool
@@ -107,6 +109,10 @@ class LayerLoader:
             include_fp8_scales=True,
             load_only_required_tensors=True,
         )
+        if self.device.type == "cuda" and getattr(self.adapter, "materialize_on_device", False):
+            # Transfer packed bytes before expanding MXFP4, in checkpoint order.
+            for key in sorted(physical):
+                self.param_buffer[key] = self.param_buffer[key].to(self.device)
         out = self._lu.materialize_model_state_dict(
             self.param_buffer,
             keys,

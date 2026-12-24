@@ -1,32 +1,8 @@
-### Kimi-K3-W4A8-INT4
+# Kimi 量化示例
 
-```bash
-cd /one-click-quant-main
-python examples/kimi/kimi_k3_mxfp4_to_int4.py \
-  --input-path /llm_models/Kimi-K3 \
-  --dry-run
+| 模型 | 量化方式 | 入口 |
+| --- | --- | --- |
+| [Kimi-K3](kimi-k3/README.md) | 将 MXFP4 权重转换为 INT4，配置 W4A8 推理 | [kimi_k3_mxfp4_to_int4.py](kimi-k3/kimi_k3_mxfp4_to_int4.py) |
+| [Kimi-K3.1-Pro](kimi-k31-pro/README.md) | 使用真实激活在线校准并打包为 SlimQuant W4A8 | [run_kimi-k31-pro.sh](kimi-k31-pro/run_kimi-k31-pro.sh) |
 
-python examples/kimi/kimi_k3_mxfp4_to_int4.py \
-  --input-path /llm_models/Kimi-K3 \
-  --output-path  /llm_models/Kimi-K3-INT4
-
-cp /llm_models/Kimi-K3/tiktoken.model \
-   /llm_models/Kimi-K3-INT4/
-```
-
-在 `/llm_models/Kimi-K3-INT4/config.json` 中找到 `compression_config` 字段，替换为：
-
-```json
-"compression_config": {
-  "quant_method": "slimquant_w4a8",
-  "ignore": [
-    "re:.*self_attn.*",
-    "re:.*shared_experts.*",
-    "re:.*mlp\\.(gate|up|gate_up|down)_proj.*",
-    "re:.*lm_head.*",
-    "re:.*vision_tower.*",
-    "re:.*mm_projector.*"
-  ]
-},
-```
-
+各模型的说明文档均以仓库根目录为命令的执行目录。

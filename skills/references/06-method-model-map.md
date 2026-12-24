@@ -110,7 +110,8 @@ python3 ./skills/scripts/score_quant_methods.py --model <HF目录> --quant-root 
 | `examples/deepseek/` | V4 / V4.1-Flash；W8/FP8/INT4/混合 |
 | `examples/glm/` | GLM-5.3 / Flash |
 | `examples/qwen/` | Qwen3.8 / Flash-Next（≠ 任意 Qwen Dense） |
-| `examples/kimi/` | Kimi-K3 |
+| `examples/kimi/kimi-k3/` | Kimi-K3 MXFP4 转 INT4、FP8 动态量化 |
+| `examples/kimi/kimi-k31-pro/` | Kimi-K3.1-Pro W4A8 在线量化 |
 | `examples/mimo/` | MiMo2 / 2.5 / 2.6-Flash-RL |
 | `examples/minimax/` | MiniMax-M3 |
 | `examples/hy4/` | HY4-Preview |

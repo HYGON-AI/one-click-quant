@@ -20,6 +20,12 @@ def resolve_checkpoint_adapter(config: Any, *, model_dir: Optional[str] = None):
             logger.info("fused_RTN checkpoint adapter: %s (local)", adapter.name)
             return adapter
 
+    # Import MoE-Quant subclasses only after the library path is configured.
+    if getattr(config, "model_type", None) == "kimi_k31":
+        from preprocess.fused_RTN.models.kimi_k31_pro import KimiK31ProCheckpointAdapter
+
+        return KimiK31ProCheckpointAdapter(config, model_dir=model_dir)
+
     from src.models.registry import get_model_adapter
 
     adapter = get_model_adapter(config)

@@ -33,13 +33,15 @@ def dump_rank_weight_map(writer: Any) -> None:
     )
 
 
-def merge_ranks(save_dir: str | Path, *, world_size: int) -> Dict[str, str]:
+def merge_ranks(
+    save_dir: str | Path, *, world_size: int, resumable: bool = False,
+) -> Dict[str, str]:
     """Merge ``rank_*/shard-*.safetensors`` -> ``model-XXXXX-of-YYYYY.safetensors``.
 
     Rank0 only. Detects duplicate weight_map keys and raises.
     """
     root = Path(save_dir)
-    if world_size <= 1:
+    if world_size <= 1 and not resumable:
         return _renumber_shards_in_dir(root)
 
     rank_dirs = [root / f"rank_{r}" for r in range(world_size)]
@@ -70,9 +72,16 @@ def merge_ranks(save_dir: str | Path, *, world_size: int) -> Dict[str, str]:
             dst_name = f"model-{global_i:05d}-of-{total:05d}.safetensors"
             src = rank_dir / fname
             dst = root / dst_name
-            if dst.exists():
-                raise FileExistsError(f"merge target exists: {dst}")
-            shutil.move(str(src), str(dst))
+            if resumable:
+                # Interrupted merges can be repeated without copying any weights.
+                if not dst.exists():
+                    os.link(src, dst)
+                elif not dst.samefile(src):
+                    raise FileExistsError(f"unrelated merge target exists: {dst}")
+            else:
+                if dst.exists():
+                    raise FileExistsError(f"merge target exists: {dst}")
+                shutil.move(str(src), str(dst))
             keys = [k for k, v in local_map.items() if v == fname]
             if not keys:
                 from safetensors import safe_open
@@ -87,8 +96,9 @@ def merge_ranks(save_dir: str | Path, *, world_size: int) -> Dict[str, str]:
                     )
                 weight_map[key] = dst_name
 
-    for d in rank_dirs:
-        shutil.rmtree(d, ignore_errors=True)
+    if not resumable:
+        for d in rank_dirs:
+            shutil.rmtree(d, ignore_errors=True)
     logger.info("merge_ranks: %s shards -> %s", total, root)
     return weight_map
 
@@ -335,6 +345,32 @@ def write_config(
     (Path(save_dir) / "config.json").write_text(
         json.dumps(cfg, indent=2) + "\n", encoding="utf-8"
     )
+
+
+def core_config_identity(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the model-class fields that a quantized pack must preserve.
+
+    Compression metadata is intentionally excluded.  These fields select the
+    Transformers/vLLM implementation and changing them can make an otherwise
+    byte-compatible checkpoint run a different forward path.
+    """
+    text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+    return {
+        "architectures": list(cfg.get("architectures") or []),
+        "model_type": cfg.get("model_type"),
+        "text_model_type": text.get("model_type"),
+    }
+
+
+def assert_core_config_identity(source_cfg: Dict[str, Any], output_cfg: Dict[str, Any]) -> None:
+    """Reject a pack whose runtime model class differs from its source."""
+    source_id = core_config_identity(source_cfg)
+    output_id = core_config_identity(output_cfg)
+    if source_id != output_id:
+        raise ValueError(
+            "quantized config changed the model implementation fields: "
+            f"source={source_id}, output={output_id}"
+        )
 
 
 def copy_aux_artifacts(*, model_dir: str, save_dir: str | Path, mq_adapter: Any) -> None:

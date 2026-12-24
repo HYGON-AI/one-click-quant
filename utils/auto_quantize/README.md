@@ -11,7 +11,7 @@ one-click-quant 中的混合精度分析工具。基于 NVIDIA ModelOpt，输入
 
 ## 使用方法
 
-在已安装适配当前 NVIDIA/DCU 的 PyTorch 环境中安装依赖，保留厂商适配的 PyTorch：
+在已安装适配当前 NVIDIA/HCU 的 PyTorch 环境中安装依赖，保留厂商适配的 PyTorch：
 
 ```bash
 python -m pip install "nvidia-modelopt[hf]==0.47.0"
@@ -48,7 +48,7 @@ EP 支持 MiMo 和 Kimi-K3/K3.1，未实现通用 TP；专家数需能被进程�
 
 Kimi-K3 使用相同命令，将 `--model` 改为 `/llm_models_2/Kimi-K3`，并选择新的输出路径。运行环境需有源模型依赖的 `fla-core`，且 KDA 算子支持反向传播。该路径只构造文本模型，按 decoder block 加载本 rank 的专家和共享权重，在块内复用，前向结束释放，反向重算时重新加载；支持源目录的嵌套 MXFP4 配置及 `weight_packed`/`weight_scale`。函数式 attention residual 投影保持浮点，不参与搜索。
 
-模型使用本地 HuggingFace 目录，包含配置、权重和 tokenizer。需要模型自定义代码时，增加 `--trust-remote-code`。DCU 同样使用 `cuda:0` 设备名。
+模型使用本地 HuggingFace 目录，包含配置、权重和 tokenizer。需要模型自定义代码时，增加 `--trust-remote-code`。HCU 同样使用 `cuda:0` 设备名。
 
 `open-platypus` 首次使用需要下载或已有缓存，也可将 `--calibration-data` 替换成本地 `.txt`、`.json`、`.jsonl` 文件。JSONL 每行一条文本，例如：
 

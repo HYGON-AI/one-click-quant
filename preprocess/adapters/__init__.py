@@ -5,10 +5,17 @@ from __future__ import annotations
 from typing import Dict, Optional, Type
 
 from preprocess.adapters.base import ModelAdapter
+from preprocess.adapters.kimi_k31_pro import KimiK31ProAdapter
 from preprocess.adapters.deepseek_v3 import DeepSeekV3Adapter
 from preprocess.adapters.qwen3_8_flash_next import Qwen38FlashNextAdapter
 
 ADAPTER_REGISTRY: Dict[str, Type[ModelAdapter]] = {
+    KimiK31ProAdapter.name: KimiK31ProAdapter,
+    "kimi_k31": KimiK31ProAdapter,
+    # K3 and K3.1 share the text projection naming; K3.1 adds optional DSA
+    # entries that remain disabled when those fields are absent from config.
+    "kimi_k3": KimiK31ProAdapter,
+    "kimi": KimiK31ProAdapter,
     Qwen38FlashNextAdapter.name: Qwen38FlashNextAdapter,
     DeepSeekV3Adapter.name: DeepSeekV3Adapter,
     # Aliases
@@ -58,6 +65,8 @@ def resolve_adapter_name(recipe: dict, config: Optional[dict] = None) -> str:
     # Weak auto-detect (optional); prefer explicit recipe.adapter.
     mt = str(cfg.get("model_type") or cfg.get("architectures") or "").lower()
     mt_compact = mt.replace("_", "").replace("-", "")
+    if "kimi_k31" in mt or "kimik31forconditionalgeneration" in mt_compact:
+        return "kimi_k31_pro"
     if "kimi_k3" in mt or mt == "kimi_k3" or "kimik3forconditionalgeneration" in mt_compact:
         return "kimi_k3"
     if "kimi" in mt or "moonshot" in mt:
@@ -85,6 +94,7 @@ def resolve_adapter_name(recipe: dict, config: Optional[dict] = None) -> str:
 __all__ = [
     "ADAPTER_REGISTRY",
     "ModelAdapter",
+    "KimiK31ProAdapter",
     "Qwen38FlashNextAdapter",
     "DeepSeekV3Adapter",
     "get_adapter",

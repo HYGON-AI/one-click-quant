@@ -2,6 +2,10 @@ from preprocess.transforms.base import PreprocessContext, PreprocessTransform
 from preprocess.transforms.flex_awq_ssz import FlexAwqSszTransform
 from preprocess.transforms.flex_smooth import FlexSmoothTransform
 from preprocess.transforms.quarot import QuaRotTransform
+from preprocess.transforms.subgraph import (
+    Subgraph, NormLinearSubgraph, LinearLinearSubgraph,
+    UpDownSubgraph, OVSubgraph, NonFusionSubgraph,
+)
 
 TRANSFORM_REGISTRY = {
     "quarot": QuaRotTransform,
@@ -16,4 +20,10 @@ __all__ = [
     "QuaRotTransform",
     "FlexSmoothTransform",
     "FlexAwqSszTransform",
+    "Subgraph",
+    "NormLinearSubgraph",
+    "LinearLinearSubgraph",
+    "UpDownSubgraph",
+    "OVSubgraph",
+    "NonFusionSubgraph",
 ]
