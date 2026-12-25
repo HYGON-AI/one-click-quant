@@ -42,7 +42,7 @@ Skills 提供从环境准备、模型取证、方法选择、量化执行到产�
 - [Skills 导航](skills/README.md)
 - [Skills 主手册](skills/SKILL.md)
 
-## examples
+## Examples
 
 模型专用量化脚本和运行示例位于 `examples/`，各模型目录的 README 说明具体命令和输入输出约定。
 
