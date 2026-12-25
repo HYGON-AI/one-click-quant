@@ -93,6 +93,7 @@
     --no-mla-to-bf16 --linear-attn-int8 \
     --kda-int8-scope qkvo --indexer-int8 --mtp-int4
 ```
+
 ### GLM-5.3-Channel-INT4-w4a8
 ```
 cd /quant_models/one-click-quant/examples/glm
@@ -141,3 +142,25 @@ python pack_quantized_model.py \
 ```
 
 默认模型、校准数据和输出目录见 [GLM-5.3 脚本](../../utils/MoE-Quant/tests/run_glm5_3_w4a8.sh)。
+
+### GLM-5.4-Channel-INT4-w4a8
+
+```bash
+  python3 quantize_glm54_int4_channel.py \
+    --input-dir /models/GLM-5.4 \
+    --output-dir /models/GLM-5.4-Channel-INT4-w4a8 \
+    --int4-backbone-experts \
+    --int4-mtp-experts
+```
+
+### GLM-5.4-Channel-FP8-w8a8
+
+```bash
+  python3 quantize_glm54_fp8_dynamic.py \
+    --input-dir /models/GLM-5.4 \
+    --output-dir /models/GLM-5.4-Channel-FP8-w8a8 \
+    --quantize-first-3-layers \
+    --quantize-shared-experts \
+    --quantize-indexer
+```
+
