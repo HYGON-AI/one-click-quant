@@ -2,14 +2,13 @@
 """
 Hy4.1-flash BF16 -> INT4 / FP8 per-channel 混合量化脚本 (compressed-tensors)。
 
-读取官方 Hy4.1-flash-INT4 模板的张量布局和激活配置，从原始 BF16 权重重新量化。
+只需官方 Hy4.1-flash BF16 权重，自动生成分片索引、量化配置和独立 DFly 输出头。
 保留融合专家布局。路由专家和 DFly logit correction 用 INT4，其余 FP8 层用 E4M3FN。
 逐行分块处理，无需载入整个模型。依赖 PyTorch 和 NumPy，使用 CPU 即可运行。
 
 从仓库根目录执行，可先加 --check-only 检查输入。
   python examples/hy4/quantize_hy41_flash_mixed_int4_fp8.py \\
       --input-dir /models/Hy4.1-flash \\
-      --template-dir /models/Hy4.1-flash-INT4 \\
       --output-dir /models/Hy4.1-flash-Channel-INT4-w4a8
 """
 
@@ -31,10 +30,15 @@ import torch
 
 FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
 INT4_DIVISORS = (7.0, 7.5, 8.0, 8.75, 9.5, 10.5, 12.0, 14.0, 16.0)
-BLOCK_ELEMENTS = 2 * 1024 ** 2
+BLOCK_ELEMENTS = 2 * 1024**2
 
 INDEX = "model.safetensors.index.json"
-DRAFT_HEAD = "model.dfly_layers.lm_head.weight"
+ATTN = ("linear_gate", "o_proj", "q_b_proj")
+DRAFT_MLP = ("down_proj", "gate_proj", "up_proj")
+CORRECTION = ("gate_proj", "up_proj", "down_proj", "out_proj")
+DRAFT = "model.dfly_layers"
+LC = DRAFT + ".logit_correction"
+DRAFT_HEAD = DRAFT + ".lm_head.weight"
 TENSOR_BYTES = {
     "F32": 4,
     "I32": 4,
@@ -57,7 +61,7 @@ AUX_FILES = (
     "tokenizer.json",
     "tokenizer_config.json",
 )
-CHUNK = 8 * 1024 ** 2
+CHUNK = 8 * 1024**2
 
 
 def require(condition, message):
@@ -92,7 +96,9 @@ def size(tensor):
 def read_header(path):
     """Check all safetensors byte ranges before copying or quantizing."""
     with path.open("rb") as f:
-        (length,) = struct.unpack("<Q", f.read(8))
+        prefix = f.read(8)
+        require(len(prefix) == 8, f"Truncated header: {path}")
+        (length,) = struct.unpack("<Q", prefix)
         require(0 < length <= 100_000_000, f"Invalid header: {path}")
         header = json.loads(f.read(length))
     header.pop("__metadata__", None)
@@ -120,55 +126,161 @@ def read_checkpoint(directory):
     return index, shards, tensors
 
 
-def channel_config(template):
-    """Rewrite weight granularity, preserving activations including nested DFly groups."""
-    config = copy.deepcopy(template)
-    converted = []
+def group(bits, strategy, targets):
+    """Serialized compressed-tensors recipe. Only weights use per-channel scales."""
+    weights = dict(
+        num_bits=bits,
+        type="int" if bits == 4 else "float",
+        strategy="channel",
+        symmetric=True,
+        dynamic=False,
+    )
+    activation = dict(num_bits=8, type="float", strategy=strategy, symmetric=True, dynamic=True)
+    if strategy == "group":
+        weights["observer"] = "minmax"
+        activation.update(group_size=128, observer=None)
+    return {
+        "weights": weights,
+        "input_activations": activation,
+        "output_activations": None,
+        "targets": targets,
+        "format": "pack-quantized" if bits == 4 else "float-quantized",
+    }
 
-    def visit(group, path):
-        if "weights" in group:
-            w = group["weights"]
-            spec = (w["num_bits"], w["type"], w["strategy"])
-            require(spec in ((4, "int", "group"), (8, "float", "block")), f"Unexpected group: {path}")
-            w.pop("group_size", None)
-            w.pop("block_structure", None)
-            w["strategy"] = "channel"
-            converted.append(path)
-        for key, value in group.items():
-            if isinstance(value, dict):
-                visit(value, path + "." + key)
 
-    visit(config["quantization_config"]["config_groups"], "")
-    require(len(converted) == 5, "Expected five Hy4.1-flash quantization groups")
-    return config, converted
+def channel_config(source):
+    """Build Hy4.1 Flash metadata from the original BF16 checkpoint."""
+    text = source.get("text_config") or {}
+    require(
+        source.get("model_type") == "hy_v4_flash"
+        and text.get("num_hidden_layers") == 42
+        and text.get("first_k_dense_replace") == 1
+        and all(
+            type(text.get(k)) is int and text[k] > 0
+            for k in ("n_routed_experts", "routed_expert_hidden_size", "moe_intermediate_size")
+        )
+        and source.get("dfly_num_hidden_layers") == 5
+        and source.get("dfly_has_own_lm_head") is False
+        and not source.get("quantization_config"),
+        "Expected an unquantized Hy4.1-flash checkpoint with a shared DFly head",
+    )
+    # Keep the original group names for compatibility with compressed-tensors loaders.
+    draft = group(
+        8,
+        "tensor",
+        [
+            rf"re:.*model\.dfly_layers\.\d+\.{module}\.{proj}$"
+            for module, projections in (("mlp", DRAFT_MLP), ("self_attn", ATTN))
+            for proj in projections
+        ],
+    )
+    draft["dfly_private_lm_head"] = group(8, "group", [r"re:.*model\.dfly_layers\.lm_head$"])
+    draft["dfly_lc_proj"] = group(
+        4, "token", [rf"re:.*model\.dfly_layers\.logit_correction\.{proj}$" for proj in CORRECTION]
+    )
+    groups = {
+        "linear_fp8": group(
+            8, "group", [r"re:.*model\.layers\.\d+\.self_attn\.(?:linear_gate|o_proj|q_b_proj)$"]
+        ),
+        "moe_int4": group(
+            4, "token", [r"re:.*model\.layers\.\d+\.mlp\.experts\.\d+\.(?:down_proj|gate_proj|up_proj)$"]
+        ),
+        "draft_fp8_block_dfly": draft,
+    }
+    config = copy.deepcopy(source)
+    config["dfly_has_own_lm_head"] = True
+    config["dfly_lm_head_provenance"] = {"source": "base", "algorithm": "rtn-v1", "mode": "fp8"}
+    config["quantization_config"] = {
+        "quant_method": "compressed-tensors",
+        "format": "mixed-precision",
+        "quantization_status": "compressed",
+        "global_compression_ratio": None,
+        "kv_cache_scheme": None,
+        "config_groups": groups,
+        "ignore": [
+            r"re:^(?:language_model\.)?lm_head$",
+            r"re:.*shared_head\.head$",
+            r"re:^visual\..*",
+            r"re:^vit\..*",
+            r"re:.*model\.layers\.(?:0|42)\.self_attn\.(?:linear_gate|o_proj|q_b_proj)$",
+            r"re:.*model\.layers\.42\.mlp\.experts\.\d+\.(?:down_proj|gate_proj|up_proj)$",
+            r"re:.*model\.dfly_layers\.\d+\.self_attn\.kv_a_proj_with_mqa$",
+            r"re:.*model\.dfly_layers\.\d+\.self_attn\.kv_b_proj$",
+            r"re:.*model\.dfly_layers\.\d+\.self_attn\.q_a_proj$",
+            r"re:.*model\.dfly_layers\.confidence_head\.proj$",
+            r"re:.*model\.dfly_layers\.mtp_fusion\.eh_proj$",
+        ],
+    }
+    return config
 
 
-def plan(header, sources):
-    """Map each template weight and its scale to a BF16 source location."""
-    tasks = {}
-    layout = copy.deepcopy(header)
-    for name, tensor in header.items():
-        if name.endswith("_packed"):
-            bits, base = 4, name[:-7]
-            require(tensor["dtype"] == "I32", f"Expected INT32 packing: {name}")
-        elif tensor["dtype"] == "F8_E4M3":
-            bits, base = 8, name
-        else:
-            continue
-        # The BF16 model shares the LM head. The INT4 template has a private draft copy.
-        key = "lm_head.weight" if name == DRAFT_HEAD else base
-        path, offset, source = sources[key]
-        shape = source["shape"]
-        require(source["dtype"] == "BF16" and len(shape) in (2, 3), f"Invalid source: {key}")
+def quantization_targets():
+    """Enumerate exact BF16 keys. Layer 0 and shared experts remain untouched."""
+    for i in range(1, 42):
+        layer = f"model.layers.{i}"
+        for proj in ("gate_up_proj", "down_proj"):
+            yield f"{layer}.mlp.experts.{proj}", 4
+        for proj in ATTN:
+            yield f"{layer}.self_attn.{proj}.weight", 8
+    for i in range(5):
+        for proj in ATTN:
+            yield f"{DRAFT}.{i}.self_attn.{proj}.weight", 8
+        for proj in DRAFT_MLP:
+            yield f"{DRAFT}.{i}.mlp.{proj}.weight", 8
+    for proj in CORRECTION:
+        yield f"{LC}.{proj}.weight", 4
+    yield DRAFT_HEAD, 8
+
+
+def plan_checkpoint(shards, sources, text_config):
+    """Preserve BF16 shard ownership and add the private head to the draft shard."""
+    layouts = {name: dict(header) for name, (_, header) in shards.items()}
+    tasks = {name: {} for name in shards}
+    shapes = {name: {} for name in shards}
+    experts = text_config["n_routed_experts"]
+    hidden = text_config["routed_expert_hidden_size"]
+    intermediate = text_config["moe_intermediate_size"]
+    for base, bits in quantization_targets():
+        private = base == DRAFT_HEAD
+        key = "lm_head.weight" if private else base
+        require(key in sources, f"Missing BF16 weight: {key}")
+        path, offset, tensor = sources[key]
+        shape = tensor["shape"]
+        expert = ".mlp.experts." in base
+        require(
+            tensor["dtype"] == "BF16" and len(shape) == (3 if expert else 2), f"Invalid source: {key}"
+        )
+        if expert:
+            expected = (
+                [experts, 2 * intermediate, hidden]
+                if base.endswith("gate_up_proj")
+                else [experts, hidden, intermediate]
+            )
+            require(shape == expected, f"Incompatible fused expert shape: {key}")
         cols = shape[-1]
-        require(0 < cols <= 32 * 1024 ** 2 and cols % 8 == 0, f"Invalid row width: {key}")
-        expected = shape[:-1] + [cols // 8 if bits == 4 else cols]
-        require(tensor["shape"] == expected, f"Shape mismatch: {name}")
+        require(0 < cols <= 32 * 1024**2 and cols % 8 == 0, f"Invalid row width: {key}")
+        shard = sources[f"{LC}.out_proj.weight"][0].name if private else path.name
+        layout = layouts[shard]
+        if bits == 4:
+            del layout[key]
+        name = base + "_packed" if bits == 4 else base
         scale = base + "_scale"
-        require(scale in header, f"Missing scale: {scale}")
-        layout[scale] = {"shape": shape[:-1] + [1], "dtype": "BF16" if bits == 4 else "F32"}
-        tasks[name] = (scale, bits, path, offset, size(source) // (cols * 2), cols)
-    return layout, tasks
+        for dest in (name, scale):
+            require(dest == key or dest not in sources, f"Conflicting output tensor: {dest}")
+        layout[name] = {
+            "dtype": "I32" if bits == 4 else "F8_E4M3",
+            "shape": shape[:-1] + [cols // 8] if bits == 4 else shape,
+        }
+        layout[scale] = {"dtype": "BF16" if bits == 4 else "F32", "shape": shape[:-1] + [1]}
+        tasks[shard][name] = (scale, bits, path, offset, math.prod(shape[:-1]), cols)
+        if base.startswith(LC + "."):
+            shape_key = base + "_shape"
+            require(shape_key not in sources, f"Conflicting output tensor: {shape_key}")
+            layout[shape_key] = {"dtype": "I64", "shape": [2]}
+            shapes[shard][shape_key] = struct.pack("<qq", *shape)
+    index = {key: shard for shard, layout in layouts.items() for key in layout}
+    require(len(index) == sum(map(len, layouts.values())), "Duplicate output tensors")
+    return index, {name: (layout, tasks[name], shapes[name]) for name, layout in layouts.items()}
 
 
 def encode_header(layout):
@@ -260,7 +372,7 @@ def quantize(raw, rows, cols, bits):
     return tensor_bytes(codes), tensor_bytes(scales), stats
 
 
-def convert_shard(src, target, start, header, layout, tasks):
+def convert_shard(src, target, start, header, layout, tasks, shapes):
     """Stream bounded chunks into disjoint weight and scale regions of one shard."""
     if not tasks:
         shutil.copyfile(src, target)
@@ -269,27 +381,31 @@ def convert_shard(src, target, start, header, layout, tasks):
     meta, dst = encode_header(layout)
     stats = {}
     provenance = {}
-    generated = set(tasks) | {t[0] for t in tasks.values()}
-    with target.open("xb") as out, src.open("rb") as template:
+    with target.open("xb") as out, src.open("rb") as source:
         out.write(meta)
 
         def seek(name, offset=0):
             out.seek(len(meta) + dst[name]["data_offsets"][0] + offset)
 
         for name, tensor in header.items():
-            if name in generated:
+            if name not in layout or name in tasks:
                 continue
-            template.seek(start + tensor["data_offsets"][0])
+            source.seek(start + tensor["data_offsets"][0])
             seek(name)
             remaining = size(tensor)
             while remaining:
-                data = template.read(min(CHUNK, remaining))
+                data = source.read(min(CHUNK, remaining))
                 require(data, f"Short read: {name}")
                 out.write(data)
                 remaining -= len(data)
+        for name, value in shapes.items():
+            seek(name)
+            out.write(value)
         for name, (scale, bits, path, offset, rows, cols) in tasks.items():
             step = max(1, BLOCK_ELEMENTS // cols)
-            hashes = {k: hashlib.sha256() for k in ("base", "weight", "scale")} if name == DRAFT_HEAD else {}
+            hashes = (
+                {k: hashlib.sha256() for k in ("base", "weight", "scale")} if name == DRAFT_HEAD else {}
+            )
             sums = [0.0, 0.0, 0.0]
             with path.open("rb") as base:
                 base.seek(offset)
@@ -335,34 +451,27 @@ def summarize(stats, category):
     }
 
 
-def run(bf16, template, output, workers=3, check_only=False):
+def run(bf16, output, workers=3, check_only=False):
     require(workers > 0, "workers must be positive")
-    for root in (bf16, template):
-        require(output != root and root not in output.parents, "Output must be outside both inputs")
+    require(output != bf16 and bf16 not in output.parents, "Output must be outside the input")
     require(not output.exists() and not output.is_symlink(), f"Output already exists: {output}")
-    config, groups = channel_config(load(template / "config.json"))
-    require(config["text_config"] == load(bf16 / "config.json")["text_config"], "Incompatible text models")
-    require(config["dfly_has_own_lm_head"] is True, "Expected private DFly head")
-    _, _, sources = read_checkpoint(bf16)
-    index, shards, _ = read_checkpoint(template)
-    plans = {k: plan(header, sources) for k, (_, header) in shards.items()}
-    counts = Counter(group_name(name) for _, tasks in plans.values() for name in tasks)
+    config = channel_config(load(bf16 / "config.json"))
+    _, shards, sources = read_checkpoint(bf16)
+    index, plans = plan_checkpoint(shards, sources, config["text_config"])
+    counts = Counter(group_name(name) for _, tasks, _ in plans.values() for name in tasks)
     expected = {"int4_experts": 82, "int4_logit_correction": 4, "fp8": 154}
     require(counts == expected, f"Unexpected Hy4.1 quantization layout: {counts}")
-    payload = sum(size(t) for layout, _ in plans.values() for t in layout.values())
-    files = [k for k in AUX_FILES if (template / k).is_file()]
+    payload = sum(size(t) for layout, _, _ in plans.values() for t in layout.values())
+    files = [k for k in AUX_FILES if (bf16 / k).is_file()]
     for name in ("LICENSE", "tokenizer.json", "tokenizer_config.json"):
-        require(name in files, f"Missing template file: {name}")
-    require(
-        (bf16 / "LICENSE").read_bytes() == (template / "LICENSE").read_bytes(), "Upstream licenses differ"
-    )
+        require(name in files, f"Missing BF16 file: {name}")
     print(f"{len(shards)} shards, {len(index)} tensors, {payload / 1024**3:.2f} GiB payload")
     print(dict(counts), flush=True)
     if check_only:
         return
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    require(shutil.disk_usage(output.parent).free >= payload + 1024 ** 3, "Insufficient disk space")
+    require(shutil.disk_usage(output.parent).free >= payload + 1024**3, "Insufficient disk space")
     # Expose the final directory only after all workers and checks succeed.
     with tempfile.TemporaryDirectory(dir=str(output.parent), prefix=".hy41-") as tmp:
         stage = Path(tmp) / "checkpoint"
@@ -371,7 +480,7 @@ def run(bf16, template, output, workers=3, check_only=False):
         draft = {}
 
         def convert(name):
-            return convert_shard(template / name, stage / name, *shards[name], *plans[name])
+            return convert_shard(bf16 / name, stage / name, *shards[name], *plans[name])
 
         with concurrent.futures.ThreadPoolExecutor(workers) as pool:
             pending = {pool.submit(convert, name): name for name in shards}
@@ -383,19 +492,29 @@ def run(bf16, template, output, workers=3, check_only=False):
 
         require(len(stats) == sum(expected.values()), "Missing quantized tensors")
         provenance = config["dfly_lm_head_provenance"]
-        require(draft.get("base_sha256") == provenance["base_sha256"], "Wrong BF16 LM head")
+        require(
+            set(draft) == {"base_sha256", "weight_sha256", "scale_sha256"}, "Missing DFly head hashes"
+        )
         provenance.update(draft)
         for name in files:
-            shutil.copyfile(template / name, stage / name)
+            shutil.copyfile(bf16 / name, stage / name)
         save(stage / "config.json", config)
         save(stage / INDEX, {"metadata": {"total_size": payload}, "weight_map": index})
         require(read_checkpoint(stage)[0] == index, "Output index mismatch")
+        shape_count = sum(len(shapes) for _, _, shapes in plans.values())
         report = {
             "shards": len(shards),
             "tensors": len(index),
             "quantized_tensors": len(stats),
-            "unchanged_tensors": len(index) - 2 * len(stats),
-            "quantized_groups": groups,
+            "unchanged_tensors": len(index) - 2 * len(stats) - shape_count,
+            "generated_shape_tensors": shape_count,
+            "quantized_groups": [
+                ".linear_fp8",
+                ".moe_int4",
+                ".draft_fp8_block_dfly",
+                ".draft_fp8_block_dfly.dfly_private_lm_head",
+                ".draft_fp8_block_dfly.dfly_lc_proj",
+            ],
             "payload_bytes": payload,
         }
         for category in expected:
@@ -410,20 +529,20 @@ def run(bf16, template, output, workers=3, check_only=False):
 
 def main():
     parser = ArgumentParser(description=__doc__, formatter_class=ArgumentDefaultsHelpFormatter)
-    parser.add_argument("--input-dir", type=Path, required=True, help="Original Hy4.1-flash BF16 directory")
     parser.add_argument(
-        "--template-dir", type=Path, required=True, help="Official Hy4.1-flash-INT4 directory"
+        "--input-dir", type=Path, required=True, help="Original Hy4.1-flash BF16 directory"
     )
-    parser.add_argument("--output-dir", type=Path, required=True, help="New directory outside both inputs")
+    parser.add_argument("--output-dir", type=Path, required=True, help="New directory outside the input")
     parser.add_argument("--workers", type=int, default=3, help="Concurrent shards")
-    parser.add_argument("--check-only", action="store_true", help="Check input layout without writing files")
+    parser.add_argument(
+        "--check-only", action="store_true", help="Check input layout without writing files"
+    )
     args = parser.parse_args()
     require(not args.output_dir.is_symlink(), "Refusing symlink output")
     if "OMP_NUM_THREADS" not in os.environ:
         torch.set_num_threads(min(4, torch.get_num_threads()))
     run(
         args.input_dir.resolve(),
-        args.template_dir.resolve(),
         args.output_dir.resolve(),
         args.workers,
         args.check_only,
