@@ -52,40 +52,62 @@
 
 ### Hy4.1-flash-Channel-INT4-w4a8（INT4 + FP8）
 
-从仓库根目录运行。需要两份完整的本地权重，脚本不会联网或覆盖已有目录。
+[量化脚本](quantize_hy41_flash_mixed_int4_fp8.py) **只需 [Tencent-Hunyuan/Hy4.1-flash](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash) 的 BF16 目录**，无需下载官方 INT4 模型。脚本使用 Python、PyTorch（支持 `torch.float8_e4m3fn`）和 NumPy 在 CPU 上离线运行，无需编译或校准数据。建议为输出预留 210 GiB。
 
-| 参数 | 上游模型 | 用途 |
-|---|---|---|
-| `--input-dir` | [Tencent-Hunyuan/Hy4.1-flash](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash) | 从 BF16 原始权重重新计算 INT4 和 FP8 |
-| `--template-dir` | [Tencent-Hunyuan/Hy4.1-flash-INT4](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4) | 提供分片布局、张量名、激活配置和未量化张量 |
-
-[量化脚本](quantize_hy41_flash_mixed_int4_fp8.py) 使用 Python、PyTorch（需支持 `torch.float8_e4m3fn`）和 NumPy，在 CPU 上直接运行，无需额外编译或准备校准数据。建议输出盘预留 210 GiB。默认并行处理 3 个分片，可通过 `--workers` 调整并发，通过 `OMP_NUM_THREADS` 控制每个分片的计算线程数。
+从仓库根目录执行。可先加 `--check-only` 检查输入配置、分片索引和张量布局。输出目录须为尚不存在的新目录。默认并行处理 3 个分片，单个分片的计算线程数可用 `OMP_NUM_THREADS` 设置。
 
 ```bash
 python3 examples/hy4/quantize_hy41_flash_mixed_int4_fp8.py \
   --input-dir /models/Hy4.1-flash \
-  --template-dir /models/Hy4.1-flash-INT4 \
   --output-dir /models/Hy4.1-flash-Channel-INT4-w4a8 \
   --workers 3
 ```
 
-首次使用可在命令末尾加 `--check-only`，只检查模型配置、索引、张量形状和分片大小。正式转换时，脚本按行分块读取权重，保留融合专家的三维布局和模板的激活量化策略。
+#### 与官方 INT4 的区别
 
-| 权重 | 转换方式 | 每个输出通道的 scale |
+[Tencent-Hunyuan/Hy4.1-flash-INT4](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4) 使用分组 INT4 和分块 FP8。本脚本保留各模块的位宽与激活量化策略，直接用原始 BF16 权重重新计算每个输出通道的 scale。
+
+| 权重 | 官方 INT4 模型 | 本脚本输出 |
 |---|---|---|
-| 82 组路由专家矩阵和 4 个 DFly logit correction 矩阵 | INT4，在 9 个候选 scale 中选取平方误差最小者 | BF16 |
-| 154 个 FP8 矩阵，含 DFly 独立 LM head | FP8 E4M3FN，按行绝对最大值除以 448 | FP32 |
+| INT4 | 每 128 个输入元素共享一个 BF16 scale | 每个输出通道一个 BF16 scale |
+| FP8 E4M3FN | 每个 128 × 128 块一个 BF16 scale | 每个输出通道一个 FP32 scale |
 
-INT4 的有符号值范围为 `[-8, 7]`，每个值加 8 后从低位到高位打包，每 8 个值占一个 INT32。DFly 独立 LM head 的来源是 BF16 主模型的 `lm_head.weight`。零行使用 scale 1。推理端需要支持融合专家和逐通道 INT4/FP8 混合精度。
+INT4 每行比较 9 个候选 scale，选择重建平方误差最小者。量化值范围为 `[-8, 7]`，加 8 后从低位到高位打包，每 8 个值占一个 INT32。FP8 的 scale 为该行绝对最大值除以 448。全零行使用 scale 1。融合专家保留三维布局，例如 `gate_up_proj_scale` 的形状从 `[512, 3072, 12]` 变为 `[512, 3072, 1]`。
 
-输出包含模型分片、索引、配置、分词器、上游许可、`per_channel_report.json` 和 `SHA256SUMS`。报告中的相对 L2 误差衡量权重重建质量，模型精度需另行评测。
+#### 各层量化格式
+
+层号从 0 开始。下表中的 INT4 和 FP8 权重均为静态逐通道量化，激活列为写入 `config.json` 的动态量化策略。
+
+| 层或模块 | 权重名称 | 权重格式 | 激活量化 |
+|---|---|---|---|
+| 主干第 0 层 | 注意力投影、Dense MLP | BF16 | 无 |
+| 主干第 1–41 层 | `self_attn.{linear_gate,o_proj,q_b_proj}` | FP8，123 个矩阵 | FP8，每 128 个元素一组 |
+| 主干第 1–41 层 | `mlp.experts.{gate_up_proj,down_proj}` | INT4，82 个融合专家张量 | FP8，逐 token |
+| 主干第 1–41 层 | 共享专家、路由器权重、`routed_expert_{up,down}_proj` | BF16 | 无 |
+| 主干第 0–41 层、DFly 第 0–4 层 | `self_attn.{q_a_proj,kv_a_proj_with_mqa,kv_b_proj}` | BF16 | 无 |
+| DFly 第 0–4 层 | `self_attn.{linear_gate,o_proj,q_b_proj}`、`mlp.{gate_proj,up_proj,down_proj}` | FP8，30 个矩阵 | FP8，逐张量 |
+| DFly 独立输出头 | `model.dfly_layers.lm_head` | FP8，1 个矩阵 | FP8，每 128 个元素一组 |
+| DFly Logit Correction | `{gate_proj,up_proj,down_proj,out_proj}` | INT4，4 个矩阵 | FP8，逐 token |
+| 其他模块 | 主模型 `lm_head`、Embedding、ViT、Engram、Indexer、归一化及偏置等 | 保留原始 BF16、FP32 或 INT32 类型 | 无新增量化 |
+
+脚本沿用 BF16 分片归属，从主模型 `lm_head.weight` 生成独立的 DFly FP8 输出头，保留原始 BF16 主输出头。4 个 Logit Correction 矩阵的 `weight_shape` 根据原始二维形状生成。推理端需支持上述混合精度和融合专家布局。
+
+#### 精度验证
+
+| 数据集 | 指标 | 上游参考（H200） | 逐通道 INT4 + FP8（BW1100） | 差值（百分点） |
+|---|---|---:|---:|---:|
+| GSM8K | Accuracy | 96.82% | 96.82%（1277/1319） | 0.00 |
+| HumanEval | Pass@1 | 96.95% | 98.78%（162/164） | +1.83 |
+| MATH-500 | Accuracy | 98.20% | 99.00%（495/500） | +0.80 |
+| GPQA Diamond | Accuracy | 93.43% | 92.42%（183/198） | −1.01 |
+
+以上为此前同一量化方案的模型评测结果，使用 vLLM 0.33.0 和 EvalScope 1.16.0。前三项采用 4 卡 TP4。GPQA Diamond 使用 8 卡 DP8/EP8 和 DFly5 标准验收，推理时路由专家激活使用 INT8。MATH-500 和 GPQA Diamond 分别按题号合并了 39 题和 4 题的复测结果。两平台的完整评测条件不完全可比，差值仅供参考。
+
+#### 输出校验
+
+验证所用 BF16 版本为 `2ba33760b0b5e2229d2f3fbe54f72138c886ca4f`。共输出 132 个分片、2,213 个张量，其中 240 个量化权重、240 个 scale、4 个形状张量、1,729 个原样保留的张量。输出目录包含配置、分词器、许可证、`per_channel_report.json` 和 `SHA256SUMS`。报告中的相对 L2 误差衡量权重重建质量。
 
 ```bash
-# 使用小型合成权重运行测试
 python3 examples/hy4/test_hy41_flash_mixed_int4_fp8.py -v
-
-# 在转换完成后校验输出文件
 (cd /models/Hy4.1-flash-Channel-INT4-w4a8 && sha256sum -c SHA256SUMS)
 ```
-
-验证所用的 ModelScope 版本为 BF16 `2ba33760b0b5e2229d2f3fbe54f72138c886ca4f` 和 INT4 `5dbfb53a7901080a094a3ff4716f8fbc78478129`，合计输出 132 个分片、2,213 个张量。
