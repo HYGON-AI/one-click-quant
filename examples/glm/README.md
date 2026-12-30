@@ -98,14 +98,14 @@
 
 在单机 8 卡容器中，从仓库根目录执行。已有配套的 576 条 `calibration.jsonl` 时跳过数据准备，直接设置 `DATASET`。
 
-准备数据时，将 [knowledge_agent.jsonl](https://huggingface.co/datasets/nvidia/Nemotron-SFT-Agentic-v4/blob/18b60c5a9925a85b6c45a6b6ca53e57a18701a51/data/knowledge_agent.jsonl) 和 [interactive_agent.jsonl](https://huggingface.co/datasets/nvidia/Nemotron-SFT-Agentic-v2/blob/7c804833427f633ccd53b582dbf02525fd680f78/data/interactive_agent.jsonl) 放入 `/work/source/`。
+首次运行会从 Hugging Face 自动下载固定版本的 Nemotron v4 和 v2 到 `/work/source/`（共约 14.5 GB）。中断后重跑可续传，已有文件通过 SHA-256 校验后复用。离线环境可将 [knowledge_agent.jsonl](https://huggingface.co/datasets/nvidia/Nemotron-SFT-Agentic-v4/resolve/18b60c5a9925a85b6c45a6b6ca53e57a18701a51/data/knowledge_agent.jsonl) 和 [interactive_agent.jsonl](https://huggingface.co/datasets/nvidia/Nemotron-SFT-Agentic-v2/resolve/7c804833427f633ccd53b582dbf02525fd680f78/data/interactive_agent.jsonl) 放入该目录，并给数据准备命令加上 `--offline`。
 
 ```bash
 cd utils/MoE-Quant
 export MODEL_PATH=/llm-models/GLM-5.3-BF16
 export DATASET=/work/data/calibration.jsonl
-PYTHONPATH=. python3 tests/prepare_glm53_nemotron.py --final --root /work --model "$MODEL_PATH"
-bash tests/run_glm5_3_w4a8.sh --final
+PYTHONPATH=. python3 tests/prepare_glm53_nemotron.py --final --root /work --model "$MODEL_PATH" &&
+  bash tests/run_glm5_3_w4a8.sh --final
 ```
 
 `--final` 对路由专家使用 W4 HMSE 和路由加权，对指定的非专家层使用 W8 absmax，MTP 路由专家使用 INT4。默认输出到 `/quant_models/GLM-5.3-CHANNEL-INT4-w4a8-MTP-INT4-final`。仅量化路由专家的旧版仍用 `bash tests/run_glm5_3_w4a8.sh --mtp-int4`。

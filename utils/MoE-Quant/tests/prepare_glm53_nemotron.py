@@ -94,16 +94,19 @@ def main():
     p.add_argument("--model", type=Path, default=Path("/bf16"))
     p.add_argument("--length", type=int, default=8192)
     p.add_argument("--knowledge", type=int, default=256)
-    p.add_argument("--final", action="store_true", help="Build the pinned 576-row calibration from raw JSONL.")
+    p.add_argument("--final", action="store_true", help="Download missing Nemotron files and build the 576-row calibration.")
+    p.add_argument("--offline", action="store_true", help="Use local data only, never download.")
     args = p.parse_args()
     if args.final:
-        from glm53_final_calibration import SOURCES, FINAL_SHA, prefixes
+        from glm53_final_calibration import SOURCES, FINAL_SHA, ensure_sources, prefixes
         if args.length != 8192 or args.knowledge != 256:
             p.error("--final requires --length 8192 and --knowledge 256")
     src, dest = args.root/"source", args.root/"data"
     dest.mkdir(parents=True, exist_ok=True)
     tok = AutoTokenizer.from_pretrained(str(args.model), local_files_only=True)
     assert tok.chat_template == (args.model/"chat_template.jinja").read_text()
+    if args.final:
+        ensure_sources(src, offline=args.offline)
     rng = random.Random(53)
     buckets = [[] for _ in range(8)]
     stats = {"limit":args.length, "seed":53, "reasoning_content":False,
