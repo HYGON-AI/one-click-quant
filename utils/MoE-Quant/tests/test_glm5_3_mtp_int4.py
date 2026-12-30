@@ -179,7 +179,12 @@ class MtpInt4Tests(unittest.TestCase):
 
     def test_validation_and_flag_exclusivity(self):
         self.adapter.validate_packing_args(self.args)
-        for override in (dict(mtp_int8=True), dict(group_size=16), dict(quantize_only_experts=True)):
+        # An experts-only run records resolved ignore rules in metadata.pt.
+        expert_args = argparse.Namespace(**(vars(self.args) | dict(
+            quantize_only_experts=True, ignore=self.adapter.resolve_ignore(None, True))))
+        self.adapter.validate_packing_args(expert_args)
+        for override in (dict(mtp_int8=True), dict(group_size=16),
+                         dict(quantize_only_experts=True, ignore=None)):
             bad = argparse.Namespace(**(vars(self.args) | override))
             with self.assertRaises(ValueError):
                 self.adapter.validate_packing_args(bad)
@@ -197,22 +202,28 @@ class MtpInt4Tests(unittest.TestCase):
                 packer.parse_args()
             self.assertEqual(error.exception.code, 2)
 
-    def test_launcher_forwards_only_the_packing_flag(self):
+    def test_launcher_hmse_and_legacy_recipes(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             bins = tmp / "bin"
             bins.mkdir()
-            for executable, output in (("torchrun", "quant"), ("python", "pack")):
+            # Capture argv without loading the full checkpoint or starting workers.
+            for executable, output in (("python3", "preflight"), ("torchrun", "quant"), ("python", "pack")):
                 stub = bins / executable
                 stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$MTP_CAPTURE_DIR/' + output + '"\n')
                 stub.chmod(0o755)
-            env = os.environ | {
+            env = {
                 "PATH": str(bins) + os.pathsep + os.environ["PATH"],
                 "MTP_CAPTURE_DIR": str(tmp), "LOG_DIR": str(tmp / "logs"),
                 "SAVE_MODEL_PATH": str(tmp / "intermediate"),
                 "PACKED_MODEL_PATH": str(tmp / "packed"),
             }
-            for flags in ([], ["--mtp-int4"]):
+            for flags, expected_mtp, hmse in (
+                ([], "--mtp-int4", True),
+                (["--mtp-int4"], "--mtp-int4", True),
+                (["--mtp-int8"], "--mtp-int8", False),
+                (["--legacy-mixed", "--mtp-int4"], "--mtp-int4", False),
+            ):
                 result = subprocess.run(["bash", str(ROOT / "tests/run_glm5_3_w4a8.sh"), *flags],
                     env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -220,8 +231,20 @@ class MtpInt4Tests(unittest.TestCase):
                 pack = (tmp / "pack").read_text().splitlines()
                 self.assertNotIn("--mtp-int4", quant)
                 self.assertNotIn("--mtp-int8", quant)
-                self.assertIn("--mtp-int4" if flags else "--mtp-int8", pack)
-                self.assertNotIn("--mtp-int8" if flags else "--mtp-int4", pack)
+                self.assertEqual([x for x in pack if x.startswith("--mtp-")], [expected_mtp])
+                self.assertEqual(pack[pack.index("--activation-bits") + 1], "8")
+                self.assertEqual("--force_int8" in quant, not hmse)
+                self.assertEqual("--router_weighted" in quant, hmse)
+                if hmse:
+                    for flag in ("--sym", "--calibration_token_ids", "--quantize_only_experts",
+                                 "--nproc-per-node=8"):
+                        self.assertIn(flag, quant)
+                    for flag, expected in (("--bits", "4"), ("--quantization_scale", "hmse"),
+                                           ("--rel_damp", "0.1"), ("--num_calibration_samples", "576"),
+                                           ("--max_sequence_length", "8192")):
+                        self.assertEqual(quant[quant.index(flag) + 1], expected)
+                    self.assertNotIn("--ignore", quant)
+                    self.assertNotIn("--group_size", quant)
 
 
 if __name__ == "__main__":

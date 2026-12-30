@@ -127,7 +127,7 @@ class GlmMoeDsaAdapter(ModelAdapter):
                 "GLM-5.3 W4A8 / W8A8 requires channel-wise weights; omit --group_size."
             )
         if mtp_int8 or mtp_int4:
-            if args.quantize_only_experts:
+            if args.quantize_only_experts and not getattr(args, "ignore", None):
                 raise ValueError("GLM-5.3 MTP RTN quantization requires the explicit --ignore recipe.")
             if not self._mtp_prefixes():
                 raise ValueError("GLM-5.3 MTP RTN quantization requires num_nextn_predict_layers > 0.")
@@ -147,6 +147,8 @@ class GlmMoeDsaAdapter(ModelAdapter):
         model_key: str,
         weight_map: Dict[str, str],
     ) -> List[str]:
+        if model_key.endswith(".weight") and model_key + "_scale" in weight_map:
+            return [model_key, model_key + "_scale"]
         return [model_key]
 
     def materialize_state_dict(
@@ -159,6 +161,17 @@ class GlmMoeDsaAdapter(ModelAdapter):
         from .. import quant_utils
 
         logical = dict(physical_state_dict)
+        # Channel-FP8 stores multiplicative [out,1] scales, unlike block FP8 *_scale_inv.
+        for key, value in list(logical.items()):
+            scale_key = key + "_scale"
+            if not key.endswith(".weight") or scale_key not in logical:
+                continue
+            scale = logical.pop(scale_key)
+            if (value.dtype not in quant_utils.FP8_DTYPES or value.ndim != 2
+                    or scale.shape != (value.shape[0], 1) or key + "_scale_inv" in logical
+                    or not torch.isfinite(scale).all() or (scale < 0).any()):
+                raise ValueError(f"Unsupported channel FP8 tensor {key}")
+            logical[key] = (value.float() * scale.float()).to(dtype)
         if not quant_utils.can_dequantize_from_fp8(logical):
             raise RuntimeError(
                 "GLM-5.3 FP8 weight is missing its matching *_scale_inv tensor."

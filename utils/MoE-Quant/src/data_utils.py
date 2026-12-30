@@ -10,6 +10,27 @@ from datasets import load_dataset, load_from_disk
 from transformers import AutoTokenizer
 
 
+def load_token_traces(path, count, max_len, vocab_size):
+    """Only use calibration records. Reject long sequences instead of losing the action."""
+    import json
+    seen = set()
+    output = []
+    with open(path) as stream:
+        for line in stream:
+            row = json.loads(line)
+            key = (row["id"], row["turn"])
+            ids = row["token_ids"]
+            if (row["split"] != "calibration" or not row["id"].startswith("calibration-")
+                    or key in seen or not 0 < row["score_start"] < len(ids) <= max_len
+                    or any(type(i) is not int or not 0 <= i < vocab_size for i in ids)):
+                raise ValueError(f"Invalid, duplicate, overlong or held-out trace {key}")
+            seen.add(key)
+            output.append(torch.tensor([ids], dtype=torch.long))
+    if len(output) != count or not output:
+        raise ValueError(f"Expected {count} traces, found {len(output)}")
+    return output
+
+
 def load_local_dataset(path: str):
     """Load a calibration corpus from a local directory, never touching the Hub.
 
