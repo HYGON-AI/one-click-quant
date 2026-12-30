@@ -6,13 +6,15 @@ set -euo pipefail
 
 usage() {
   cat <<'HELP'
-bash tests/run_glm5_3_w4a8_hmse.sh check BF16_DIR CALIBRATION_JSONL
-bash tests/run_glm5_3_w4a8_hmse.sh all   BF16_DIR CALIBRATION_JSONL WORK_DIR
-bash tests/run_glm5_3_w4a8_hmse.sh pack  BF16_DIR WORK_DIR
+bash tests/run_glm5_3_w4a8_hmse.sh [--final] check BF16_DIR CALIBRATION_JSONL
+bash tests/run_glm5_3_w4a8_hmse.sh [--final] all   BF16_DIR CALIBRATION_JSONL WORK_DIR
+bash tests/run_glm5_3_w4a8_hmse.sh [--final] pack  BF16_DIR WORK_DIR
 Use IMAGE to select a local Docker image. check runs without DCU devices.
 HELP
 }
 fail() { echo "$*" >&2; exit 1; }
+variant=()
+if [[ ${1:-} == --final ]]; then variant=(--final); shift; fi
 mode=${1:-help}
 case "$mode" in
   help|-h|--help) usage; exit 0 ;;
@@ -39,7 +41,7 @@ if [[ $mode != pack ]]; then
   opts+=(-v "$dataset:/data/calibration.jsonl:ro" -e DATASET=/data/calibration.jsonl)
 fi
 if [[ $mode == check ]]; then
-  exec docker run --network none "${opts[@]}" "$image" "$runner" --check
+  exec docker run --network none "${opts[@]}" "$image" "$runner" "${variant[@]}" --check
 fi
 
 if [[ $mode == all ]]; then work=$4; else work=$3; fi
@@ -50,6 +52,7 @@ mkdir -p -- "$work"
 exec 9>"$work/quantization.lock"
 flock -n 9 || fail "Another run is using $work"
 output="$work/GLM-5.3-CHANNEL-INT4-w4a8-GPTQ-Banking-HMSE-RD010-MTP-INT4"
+if (( ${#variant[@]} )); then output="$work/GLM-5.3-CHANNEL-INT4-w4a8-MTP-INT4-final"; fi
 [[ ! -e $output && ! -L $output ]] || fail "Output already exists: $output"
 mid="$work/intermediate"
 if [[ $mode == pack ]]; then
@@ -68,7 +71,7 @@ docker run "${opts[@]}" --device /dev/kfd --device /dev/dri --group-add video \
   -e HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
   -v "$stage:/packed" -v "$work/logs:/logs" \
   -e SAVE_MODEL_PATH=/intermediate -e PACKED_MODEL_PATH=/packed -e LOG_DIR=/logs \
-  "$image" "$runner" "${args[@]}"
+  "$image" "$runner" "${variant[@]}" "${args[@]}"
 [[ -s $stage/model.safetensors.index.json && -s $stage/config.json ]] || fail "Incomplete export: $stage"
 mv -nT -- "$stage" "$output"
 [[ ! -e $stage ]] || fail "Could not publish $stage"

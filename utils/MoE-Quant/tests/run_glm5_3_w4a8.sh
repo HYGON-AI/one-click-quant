@@ -7,22 +7,25 @@ cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 usage() {
   cat <<HELP
-Usage: bash $0 [--mtp-int4 | --check | --pack-only]
+Usage: bash $0 [--final] [--mtp-int4 | --check | --pack-only]
        bash $0 --legacy-mixed [--mtp-int4 | --mtp-int8]
 Default: GLM-5.3 BF16, 8 ranks, 576 Banking HMSE traces, MTP INT4.
+--final: mixed W4 HMSE / W8 absmax, router weighting and MTP INT4.
 Set MODEL_PATH, DATASET, SAVE_MODEL_PATH, PACKED_MODEL_PATH and LOG_DIR as needed.
 HELP
 }
 fail() { echo "$*" >&2; exit 1; }
 
+final=0
+if [[ ${1:-} == --final ]]; then final=1; shift; fi
 mode=all
 mtp=--mtp-int4
 case "${1:-}" in
   ''|--mtp-int4) ;;
   --check) mode=check ;;
   --pack-only) mode=pack ;;
-  --legacy-mixed) shift; mode=mixed; mtp=${1:---mtp-int8} ;;
-  --mtp-int8) mode=mixed; mtp=--mtp-int8 ;; # Old explicit invocation.
+  --legacy-mixed) (( ! final )) || fail "Incompatible with --final"; shift; mode=mixed; mtp=${1:---mtp-int8} ;;
+  --mtp-int8) (( ! final )) || fail "Incompatible with --final"; mode=mixed; mtp=--mtp-int8 ;; # Old explicit invocation.
   -h|--help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
@@ -33,6 +36,8 @@ fi
 MODEL_PATH=${MODEL_PATH:-/llm-models/GLM-5.3-BF16}
 LOG_DIR=${LOG_DIR:-$PWD/logs}
 name=GLM-5.3-CHANNEL-INT4-w4a8-GPTQ
+ignore_rule='re:.*\.self_attn\.kv_b_proj$'
+int8_rule='re:.*\.mlp\.(?:gate|up|down)_proj$,re:.*\.mlp\.shared_experts\.(?:gate|up|down)_proj$,re:.*\.self_attn\.(?:q_a_proj|q_b_proj|kv_a_proj_with_mqa|o_proj)$,re:.*\.self_attn\.indexer\.(?:wq_b|wk)$'
 if [[ $mode == mixed ]]; then
   # Preserve the earlier dense/shared/attention INT8 recipe on explicit request.
   DATASET=${DATASET:-$PWD/OpenThoughts-114k}
@@ -42,17 +47,22 @@ if [[ $mode == mixed ]]; then
   MASTER_PORT=${MASTER_PORT:-29501}
   NUM_CALIBRATION_SAMPLES=${NUM_CALIBRATION_SAMPLES:-512}
   MAX_SEQUENCE_LENGTH=${MAX_SEQUENCE_LENGTH:-4096}
-  scope=(
-    --ignore 're:.*\.self_attn\.kv_b_proj$'
-    --force_int8 're:.*\.mlp\.(?:gate|up|down)_proj$,re:.*\.mlp\.shared_experts\.(?:gate|up|down)_proj$,re:.*\.self_attn\.(?:q_a_proj|q_b_proj|kv_a_proj_with_mqa|o_proj)$,re:.*\.self_attn\.indexer\.(?:wq_b|wk)$'
-  )
+  scope=(--ignore "$ignore_rule" --force_int8 "$int8_rule")
   case "${CALIBRATION_TOKEN_IDS:-0}" in
     0) ;;
     1) scope+=(--calibration_token_ids) ;;
     *) fail "CALIBRATION_TOKEN_IDS must be 0 or 1" ;;
   esac
 else
-  name+=-Banking-HMSE-RD010-MTP-INT4
+  scope=(--calibration_token_ids --quantization_scale hmse --router_weighted)
+  if (( final )); then
+    name=GLM-5.3-CHANNEL-INT4-w4a8-MTP-INT4-final
+    scope+=(--ignore "$ignore_rule" --force_int8 "$int8_rule")
+    MASTER_PORT=${MASTER_PORT:-29521}
+  else
+    name+=-Banking-HMSE-RD010-MTP-INT4
+    scope+=(--quantize_only_experts)
+  fi
   DATASET=${DATASET:-/data/calibration.jsonl}
   NPROC_PER_NODE=${NPROC_PER_NODE:-8}
   MASTER_PORT=${MASTER_PORT:-29511}
@@ -61,7 +71,6 @@ else
   [[ $NPROC_PER_NODE == 8 && $NUM_CALIBRATION_SAMPLES == 576 &&
      $MAX_SEQUENCE_LENGTH == 8192 && ${CALIBRATION_TOKEN_IDS:-1} == 1 ]] ||
     fail "HMSE RD010 requires 8 ranks, 576 token traces and max length 8192."
-  scope=(--calibration_token_ids --quantization_scale hmse --router_weighted --quantize_only_experts)
   export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
 fi
 SAVE_MODEL_PATH=${SAVE_MODEL_PATH:-/quant_models/$name-intermediate}
@@ -69,13 +78,13 @@ PACKED_MODEL_PATH=${PACKED_MODEL_PATH:-/quant_models/$name}
 export PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HF_DATASETS_OFFLINE=1
 
 if [[ $mode != mixed ]]; then
-  python3 - "$MODEL_PATH" "$DATASET" "$mode" "$SAVE_MODEL_PATH" <<'PY'
+  python3 - "$MODEL_PATH" "$DATASET" "$mode" "$SAVE_MODEL_PATH" "$final" "$ignore_rule" "$int8_rule" <<'PY'
 import hashlib
 import json
 from pathlib import Path
 import sys
 
-model, data, mode, intermediate = sys.argv[1:]
+model, data, mode, intermediate, final, ignore_rule, int8_rule = sys.argv[1:]
 model = Path(model)
 cfg = json.loads((model / "config.json").read_bytes())
 if (cfg.get("model_type") != "glm_moe_dsa" or cfg.get("num_hidden_layers") != 78
@@ -91,8 +100,13 @@ if mode == "pack":
     meta = torch.load(Path(intermediate) / "metadata.pt", map_location="cpu", weights_only=True)
     expected = dict(complete=True, bits=4, sym=True, group_size=None, quantize_only_experts=True,
                     router_weighted=True, clip="hmse", force_int8=[])
+    if final == "1":
+        expected.update(quantize_only_experts=False, force_int8=int8_rule.split(","),
+                        rel_damp=0.1, non_expert_clip="absmax")
+        if ignore_rule not in meta.get("ignore", []):
+            sys.exit("Missing final kv_b_proj exclusion.")
     if not meta.get("ignore") or any(k not in meta or meta[k] != v for k, v in expected.items()):
-        sys.exit("Expected completed expert-only W4 HMSE metadata.")
+        sys.exit("Incompatible HMSE metadata for the selected recipe.")
 else:
     expected = "5e78c69541a5d7db1db78b087b57b664930c3941f1b43e713a1ef120e1c3a340"
     if not Path(data).is_file():

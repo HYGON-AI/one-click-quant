@@ -22,6 +22,24 @@ def channel_pack(code, scale):
 
 
 class RouterTests(unittest.TestCase):
+    def test_mixed_scope(self):
+        from types import SimpleNamespace
+        from quant import layer_scale_method
+        adapter = GlmMoeDsaAdapter(SimpleNamespace())
+        args = SimpleNamespace(bits=4, quantization_scale="hmse", router_weighted=True,
+                               force_int8=[r"re:.*\.mlp\.shared_experts\..*", r"re:.*\.self_attn\.o_proj$"])
+        routed = "model.layers.3.mlp.experts.15.gate_proj"
+        self.assertEqual(layer_scale_method(args, adapter, routed), "hmse")
+        for name in ("model.layers.3.mlp.shared_experts.gate_proj", "model.layers.1.self_attn.o_proj"):
+            self.assertEqual(layer_scale_method(args, adapter, name), "absmax")
+        with self.assertRaises(ValueError):
+            layer_scale_method(args, adapter, "model.layers.1.mlp.up_proj")
+        args.force_int8 = [r"re:.*"]
+        with self.assertRaises(ValueError):
+            layer_scale_method(args, adapter, routed)
+        with self.assertRaises(ValueError):
+            gptq.GPTQ(torch.nn.Linear(4, 3), quantization_scale="hmse").quantize(8)
+
     def test_routing(self):
         layer = torch.nn.Linear(4,3,bias=False)
         h = gptq.GPTQ(layer)
@@ -104,4 +122,3 @@ if __name__=='__main__':
         sys.argv.remove('--mounts')
         check_mounts()
     unittest.main()
-

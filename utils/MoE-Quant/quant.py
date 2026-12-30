@@ -199,10 +199,13 @@ def build_model_context(args, runtime):
     print(f"[INFO] model adapter={adapter.name}")
     adapter.validate_quantization_args(args)
     if getattr(args, "router_weighted", False) or getattr(args, "quantization_scale", "") == "hmse":
-        if (adapter.name != "glm_moe_dsa" or not args.quantize_only_experts or args.bits != 4
-                or args.group_size is not None or not args.sym or args.force_int8
+        expert_only = args.quantize_only_experts and not args.force_int8
+        mixed = not args.quantize_only_experts and args.ignore and args.force_int8
+        if (adapter.name != "glm_moe_dsa" or not (expert_only or mixed) or args.bits != 4
+                or args.group_size is not None or not args.sym
                 or args.tie_gptq_handles or args.resume):
-            raise ValueError("Use fresh GLM-5.3 expert-only symmetric channel W4 GPTQ for router weighting/HMSE.")
+            raise ValueError("Router weighting/HMSE requires fresh GLM-5.3 symmetric channel W4 experts "
+                             "with either expert-only scope or explicit --ignore and --force_int8.")
     if getattr(args, "pilot_last_layer", None) is not None:
         if not 0 <= args.pilot_last_layer < config.num_hidden_layers or args.resume:
             raise ValueError("Bad pilot range or resume request")
@@ -286,6 +289,18 @@ def initialize_embeddings(args, runtime, model_context, calibration, checkpoint)
     ]
 
 
+def layer_scale_method(args, adapter, name):
+    """Restrict router weighting and the signed 4-bit HMSE grid to routed experts."""
+    method = args.quantization_scale
+    if method != "hmse" and not getattr(args, "router_weighted", False):
+        return method
+    routed = adapter.is_routed_expert(name)
+    bits = adapter.resolve_layer_bits(name, args.bits, args.force_int8)
+    if bits != (4 if routed else 8):
+        raise ValueError(f"Expected W4 routed experts and W8 other quantized layers, got W{bits} for {name}")
+    return "absmax" if method == "hmse" and not routed else method
+
+
 def collect(block, block_idx, model, args, adapter, ignore_rules, inputs, position_ids, block_states, device, rank):
     # Candidates come from the live module tree; normalise their names at once so
     # the ignore matcher, the output directories and the packer all agree.
@@ -322,7 +337,7 @@ def collect(block, block_idx, model, args, adapter, ignore_rules, inputs, positi
                 tied_gptq_handle = handles[tied_layer_name]
         handles[layer_name] = gptq.GPTQ(
             layer, args.group_size, args.sym, args.rel_damp, args.block_size,
-            args.quantization_order, args.quantization_scale,
+            args.quantization_order, layer_scale_method(args, adapter, layer_name),
             # Hessian all-reduce follows the structural predicate, never the
             # ignore rules: only routed experts are rank-local under EP.
             is_distributed=not adapter.is_routed_expert(layer_name),
@@ -385,6 +400,9 @@ def save_quantization_metadata(args, ignore_rules, adapter=None):
         }
         if getattr(args, "router_weighted", False) or getattr(args, "quantization_scale", "") == "hmse":
             metadata.update(router_weighted=args.router_weighted, clip=args.quantization_scale)
+            if args.force_int8:
+                metadata.update(non_expert_clip="absmax" if args.quantization_scale == "hmse"
+                                else args.quantization_scale, rel_damp=args.rel_damp)
         if adapter is not None:
             metadata.update(adapter.quantization_metadata())
         os.makedirs(args.save_dir, exist_ok=True)

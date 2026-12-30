@@ -247,6 +247,8 @@ class GPTQ:
         return qweight, scale, zero
 
     def quantize(self, bits: int | float) -> Tensor:
+        if self.quantization_scale == "hmse" and bits != 4:
+            raise ValueError("hmse_channel_w4 requires 4-bit weights")
         self.quantization_pre_step()
         return self._quantize(bits)
 

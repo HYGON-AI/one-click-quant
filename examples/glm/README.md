@@ -96,18 +96,21 @@
 
 ### GLM-5.3-Channel-INT4-w4a8
 
-在单机 8 卡量化容器中，从仓库根目录执行。将模型和配套的 576 条校准数据路径改为实际路径。
+在单机 8 卡容器中，从仓库根目录执行。已有配套的 576 条 `calibration.jsonl` 时跳过数据准备，直接设置 `DATASET`。
+
+准备数据时，将 [knowledge_agent.jsonl](https://huggingface.co/datasets/nvidia/Nemotron-SFT-Agentic-v4/blob/18b60c5a9925a85b6c45a6b6ca53e57a18701a51/data/knowledge_agent.jsonl) 和 [interactive_agent.jsonl](https://huggingface.co/datasets/nvidia/Nemotron-SFT-Agentic-v2/blob/7c804833427f633ccd53b582dbf02525fd680f78/data/interactive_agent.jsonl) 放入 `/work/source/`。
 
 ```bash
 cd utils/MoE-Quant
 export MODEL_PATH=/llm-models/GLM-5.3-BF16
-export DATASET=/data/calibration.jsonl
-export PACKED_MODEL_PATH=/quant_models/GLM-5.3-CHANNEL-INT4-w4a8-GPTQ-Banking-HMSE-RD010-MTP-INT4
-
-bash tests/run_glm5_3_w4a8.sh --mtp-int4
+export DATASET=/work/data/calibration.jsonl
+PYTHONPATH=. python3 tests/prepare_glm53_nemotron.py --final --root /work --model "$MODEL_PATH"
+bash tests/run_glm5_3_w4a8.sh --final
 ```
 
-[量化脚本](../../utils/MoE-Quant/tests/run_glm5_3_w4a8.sh)默认使用 GPTQ + HMSE，完成后模型保存在 `$PACKED_MODEL_PATH`。宿主机可用 [Docker 启动脚本](../../utils/MoE-Quant/tests/run_glm5_3_w4a8_hmse.sh) 执行 `all <BF16目录> <校准文件> <工作目录>`。
+`--final` 对路由专家使用 W4 HMSE 和路由加权，对指定的非专家层使用 W8 absmax，MTP 路由专家使用 INT4。默认输出到 `/quant_models/GLM-5.3-CHANNEL-INT4-w4a8-MTP-INT4-final`。仅量化路由专家的旧版仍用 `bash tests/run_glm5_3_w4a8.sh --mtp-int4`。
+
+宿主机可用 [Docker 启动脚本](../../utils/MoE-Quant/tests/run_glm5_3_w4a8_hmse.sh) 执行 `--final all <BF16目录> <校准文件> <工作目录>`。
 
 ### GLM-5.3 / GLM-5.3-Flash 混合精度 GPTQ W4A8
 
