@@ -8,7 +8,7 @@ DeepSeek-V4.1-Flash FP4/FP8 block -> 混合精度 INT4/INT8 转换脚本
   1. 反量化原始 checkpoint 中的 FP4/FP8 block 权重为 FP32
   2. 主干 routed experts 重新量化为 INT4 (pack-quantized, int32-lane)
   3. 按优先级分层把部分 FP8 线层重新量化为 INT8 (int-quantized, channelwise)
-  4. 其余特殊层反量化为 BF16;engram.embed 原样透传 FP8
+  4. 其余特殊层反量化为 BF16;engram.embed 默认透传 FP8，可选 --engram-embed-int4
   5. 更新 config.json 和 index 文件
 
 原始模型格式（见 config.json）:
@@ -135,7 +135,7 @@ DeepSeek-V4.1-Flash FP4/FP8 block -> 混合精度 INT4/INT8 转换脚本
   attn.q_norm / kv_norm / attn_norm / ffn_norm / 各层 RMSNorm
   ffn.gate (router)                    误差会改变 expert 选择
   hc_attn_* / hc_ffn_* / attn_sink     原始 FP32, 非 2D Linear
-  engram.embed                         原样透传 FP8 + 裸 .scale (硬编码格式)
+  engram.embed                         默认 FP8 + E8M0;可选 INT4 (group 32) + BF16 scale
   engram.q_weight / k_weight           原始未量化
   mtp 的**非 experts** 部分 (shared_experts / attn / ffn.gate / main_proj /
       *_norm / markov_head / confidence_head / hc_* / engram)
@@ -210,6 +210,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
 from dataclasses import dataclass
 from glob import glob
@@ -236,6 +237,7 @@ FP4_BLOCK_SIZE = 32
 FP8_BLOCK_SIZE = 32
 
 INT4_QMAX = 7
+ENGRAM_INT4_GROUP_SIZE = 32
 INT8_QMAX = 127.0
 
 # engram.wkv 的三种处理方式
@@ -347,6 +349,7 @@ class ConvOptions:
     int8_p2: bool = False         # 优先级二: attn.wq_a / wkv / wq_b -> INT8
     int8_p3: bool = False         # 优先级三: attn.wo_b / indexer.wq_b / engram.wkv -> INT8
     int8_wo_a: bool = False       # 可选: attn.wo_a -> INT8 (vLLM 现有 o_proj 路径不支持)
+    engram_embed_int4: bool = False
     engram_wkv_mode: str = "bf16"  # bf16 | blockwise | int8
     mtp_experts: str = "int4"     # MTP routed experts: bf16 | int4 | int8
     quantize_markov_head: bool = False  # 可选: mtp.*.markov_head.head -> INT8
@@ -636,6 +639,64 @@ def is_fp8_blockwise_to_bf16(
 # 主转换流程
 # --------------------------------------------------------------------------- #
 
+def _save_engram_int4_shard(
+    output_path: str,
+    tensors: dict[str, torch.Tensor],
+    embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]],
+    device: torch.device,
+) -> None:
+    """Write packed Engram rows in batches into a Safetensors shard."""
+    group_size = ENGRAM_INT4_GROUP_SIZE
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(output_path))) as tmp:
+        base_path = os.path.join(tmp, "base.safetensors")
+        shard_path = os.path.join(tmp, "output.safetensors")
+        save_file(tensors, base_path)
+        with open(base_path, "rb") as base, open(shard_path, "wb") as output:
+            header_size = int.from_bytes(base.read(8), "little")
+            header = json.loads(base.read(header_size))
+            offset = os.fstat(base.fileno()).st_size - base.tell()
+            for prefix, (weight, _) in embeddings.items():
+                rows, dim = weight.shape
+                for suffix, dtype, columns, itemsize in (
+                    ("weight_packed", "I32", dim // 8, 4),
+                    ("weight_scale", "BF16", dim // group_size, 2),
+                ):
+                    end = offset + rows * columns * itemsize
+                    header[f"{prefix}.{suffix}"] = {
+                        "dtype": dtype,
+                        "shape": [rows, columns],
+                        "data_offsets": [offset, end],
+                    }
+                    offset = end
+
+            encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
+            encoded += b" " * (-len(encoded) % 8)
+            data_start = 8 + len(encoded)
+            output.write(len(encoded).to_bytes(8, "little"))
+            output.write(encoded)
+            shutil.copyfileobj(base, output, length=8 * 1024 * 1024)
+
+            for prefix, (weight, scale) in embeddings.items():
+                packed_start = header[f"{prefix}.weight_packed"]["data_offsets"][0]
+                scale_start = header[f"{prefix}.weight_scale"]["data_offsets"][0]
+                rows, dim = weight.shape
+                for start in range(0, rows, 65536):
+                    end = min(start + 65536, rows)
+                    values = dequant_fp8_blockwise(
+                        weight[start:end].to(device), scale[start:end].to(device)
+                    )
+                    codes, new_scale = quantize_int4(values, group_size)
+                    packed = pack_int4_to_int32(codes).cpu()
+                    bf16_scale = new_scale.to(dtype=torch.bfloat16, device="cpu")
+                    output.seek(data_start + packed_start + start * (dim // 2))
+                    output.write(packed.numpy().tobytes())
+                    output.seek(data_start + scale_start + start * (dim // group_size) * 2)
+                    output.write(bf16_scale.view(torch.uint8).numpy().tobytes())
+            if output.tell() != data_start + offset:
+                raise OSError("Engram INT4 shard size differs from its Safetensors header")
+        os.replace(shard_path, output_path)
+
+
 def convert_one_file(
     input_path: str,
     output_path: str,
@@ -647,7 +708,7 @@ def convert_one_file(
 
     分支顺序 (先窄后宽, 命中即出):
       0.  .scale                       -> 丢弃 (由各分支重写)
-      1.  engram.embed                 -> 原样透传 FP8 + 保留裸 .scale
+      1.  engram.embed                 -> FP8 透传或 INT4 group 32 + BF16 scale
       2.  engram.wkv                   -> int8 / bf16 / blockwise(透传)
       3.  routed experts (主干)         -> INT4 pack-quantized
       4.  MTP experts                  -> BF16
@@ -676,6 +737,7 @@ def convert_one_file(
             state_dict[name] = f.get_tensor(name)
 
     new_state_dict: dict[str, torch.Tensor] = {}
+    engram_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
     for name, tensor in state_dict.items():
         # scale 键由 weight 分支处理; 未被处理的 scale 由后续分支判定是否保留
@@ -686,8 +748,25 @@ def convert_one_file(
         prefix = weight_prefix(name)
         is_weight = name.endswith(".weight")
 
-        # 1. engram.embed: 原样透传 FP8 + 保留裸 .scale (sglang 硬编码)
+        # 1. engram.embed: 可选量化主干查表权重
         if is_engram_embed(name):
+            if opts.engram_embed_int4 and name.startswith("layers.") and is_weight:
+                scale = state_dict.get(scale_name)
+                if (
+                    tensor.ndim != 2
+                    or tensor.shape[1] % ENGRAM_INT4_GROUP_SIZE
+                    or tensor.dtype != torch.float8_e4m3fn
+                    or scale is None
+                    or scale.dtype != torch.float8_e8m0fnu
+                    or scale.shape != (tensor.shape[0], tensor.shape[1] // ENGRAM_INT4_GROUP_SIZE)
+                ):
+                    raise ValueError(f"{name}: expected E4M3 rows with one E8M0 scale per 32 elements")
+                engram_embeddings[prefix] = (tensor, scale)
+                new_state_dict[f"{prefix}.weight_shape"] = torch.tensor(
+                    tensor.shape, dtype=torch.int64
+                )
+                stats["engram_embed_int4"] += 1
+                continue
             new_state_dict[name] = tensor
             if scale_name in state_dict:
                 new_state_dict[scale_name] = state_dict[scale_name]
@@ -835,7 +914,10 @@ def convert_one_file(
         new_state_dict[name] = tensor
         stats["kept"] += 1
 
-    save_file(new_state_dict, output_path)
+    if engram_embeddings:
+        _save_engram_int4_shard(output_path, new_state_dict, engram_embeddings, device)
+    else:
+        save_file(new_state_dict, output_path)
 
 
 # --------------------------------------------------------------------------- #
@@ -859,6 +941,7 @@ _STATS_KEYS = (
     "mtp_expert_no_scale",
     "fp8_to_bf16",
     "engram_embed_passthrough",
+    "engram_embed_int4",
     "engram_wkv_bf16",
     "engram_wkv_passthrough",
     "kept",
@@ -1388,7 +1471,7 @@ def _rebuild_index(
       - 加入 routed experts 新键 (weight_packed / weight_scale / weight_shape)
       - 加入 INT8 层的 weight (int8) + weight_scale (fp32)
       - 剔除所有已反量化为 BF16 层的旧 .scale
-      - 保留 engram.embed 的 .scale 透传
+      - 记录 engram.embed 的 FP8 或 INT4 张量键
     """
     index_path = os.path.join(output_dir, "model.safetensors.index.json")
     if not os.path.exists(index_path):
@@ -1456,6 +1539,12 @@ def copy_metadata(
     config.pop("quantization_config", None)
 
     config["quantization_config"] = build_compression_config(opts)
+    if opts.engram_embed_int4:
+        config["quantization_config"].update(
+            engram_embed_quant="int4",
+            engram_embed_block_size=ENGRAM_INT4_GROUP_SIZE,
+            engram_embed_scale_dtype="bf16",
+        )
 
     with open(config_path, "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2, ensure_ascii=False, sort_keys=True)
@@ -1551,7 +1640,10 @@ def write_summary(
                 "all RMSNorm / MoE router gate / hc_* / attn_sink / "
                 "engram.q_weight / engram.k_weight / vision / aligner / embed / head"
             ),
-            "engram.embed": "FP8 e4m3fn + ue8m0 scale (passthrough)",
+            "engram.embed": (
+                "INT4 (group 32) + BF16 scale" if opts.engram_embed_int4
+                else "FP8 e4m3fn + ue8m0 scale (passthrough)"
+            ),
             "engram.wkv": _engram_wkv_desc(opts.engram_wkv_mode),
             "shared_experts_original_dtype": "FP8 E4M3FN blockwise 32x32 (原始有 .scale)",
         },
@@ -1966,6 +2058,12 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--engram-embed-int4",
+        action="store_true",
+        help="Quantize backbone Engram embedding tables to packed INT4 "
+             "with group size 32 and BF16 scales. Requires an INT4 Engram loader.",
+    )
+    parser.add_argument(
         "--engram-wkv-mode",
         type=str,
         choices=list(ENGRAM_WKV_MODES),
@@ -2065,6 +2163,7 @@ def main() -> None:
         int8_p2=args.int8_p2,
         int8_p3=args.int8_p3,
         int8_wo_a=args.int8_wo_a,
+        engram_embed_int4=args.engram_embed_int4,
         engram_wkv_mode=engram_wkv_mode,
         mtp_experts=args.mtp_experts,
         quantize_markov_head=args.quantize_markov_head,
@@ -2094,6 +2193,7 @@ def main() -> None:
         print("  !! WARNING: --int8-wo-a 产物需要 vLLM 的 wo_a 运行时 dequant patch "
               "(或引擎自带 INT8 BMM kernel), 未打补丁的 vLLM 会在首次前向崩溃 "
               "(见脚本顶部说明)")
+    print(f"  engram_embed      : {'INT4 group 32 + BF16 scale' if opts.engram_embed_int4 else 'FP8'}")
     print(f"  engram_wkv_mode   : {opts.engram_wkv_mode}")
     print(f"  markov_head INT8  : {'ON ' if opts.quantize_markov_head else 'off'} (mtp.*.markov_head.head)")
     print(f"  lm_head INT8      : {'ON ' if opts.quantize_lm_head else 'off'} (head.weight)")
